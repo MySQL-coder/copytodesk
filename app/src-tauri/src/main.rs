@@ -120,30 +120,25 @@ async fn host_kick_viewers(state: State<'_, AppState>) -> Result<bool, String> {
     Ok(false)
 }
 
-#[tauri::command]
-async fn connect_remote(
+async fn establish_remote_client<F>(
     app: AppHandle,
-    state: State<'_, AppState>,
+    state: &State<'_, AppState>,
     params: ConnectParams,
-    frame_channel: Option<Channel<InvokeResponseBody>>,
-) -> Result<ConnectInfo, String> {
+    on_raw_frame: F,
+) -> Result<ConnectInfo, String>
+where
+    F: Fn(Vec<u8>) + Send + Sync + 'static,
+{
     if let Some(prev) = state.client.write().await.take() {
         prev.disconnect();
     }
-    let app_frames = app.clone();
     let app_cursor = app.clone();
     let app_rtt = app.clone();
     let app_clip = app.clone();
-    let app_disc = app.clone();
+    let app_disc = app;
     let client = RemoteClient::connect_streaming(
         &params,
-        move |raw_frame| {
-            if let Some(ref ch) = frame_channel {
-                let _ = ch.send(InvokeResponseBody::Raw(raw_frame));
-            } else if let Some(tile_ev) = RemoteClient::decode_raw_frame_to_event(&raw_frame) {
-                let _ = app_frames.emit("remote-tile-frame", &tile_ev);
-            }
-        },
+        on_raw_frame,
         move |cur_ev| {
             let _ = app_cursor.emit("remote-cursor", &cur_ev);
         },
@@ -162,6 +157,34 @@ async fn connect_remote(
     let info = client.info.clone();
     *state.client.write().await = Some(Arc::new(client));
     Ok(info)
+}
+
+#[tauri::command]
+async fn connect_remote(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    params: ConnectParams,
+    frame_channel: Channel<InvokeResponseBody>,
+) -> Result<ConnectInfo, String> {
+    establish_remote_client(app, &state, params, move |raw_frame| {
+        let _ = frame_channel.send(InvokeResponseBody::Raw(raw_frame));
+    })
+    .await
+}
+
+#[tauri::command]
+async fn connect_remote_fallback(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    params: ConnectParams,
+) -> Result<ConnectInfo, String> {
+    let app_frames = app.clone();
+    establish_remote_client(app, &state, params, move |raw_frame| {
+        if let Some(tile_ev) = RemoteClient::decode_raw_frame_to_event(&raw_frame) {
+            let _ = app_frames.emit("remote-tile-frame", &tile_ev);
+        }
+    })
+    .await
 }
 
 #[tauri::command]
@@ -652,6 +675,7 @@ fn main() {
             host_status,
             host_kick_viewers,
             connect_remote,
+            connect_remote_fallback,
             disconnect_remote,
             remote_set_stream_quality,
             remote_select_monitor,

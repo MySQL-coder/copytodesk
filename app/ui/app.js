@@ -1045,7 +1045,9 @@ window.addEventListener('DOMContentLoaded', () => {
         const { maxWidth, quality } = currentQuality();
         const params = { ...lastConnectParams, initialMaxWidth: maxWidth, initialQuality: quality };
         const frameChannel = createFrameStreamChannel();
-        const info = await invoke('connect_remote', { params, frameChannel });
+        const info = frameChannel
+          ? await invoke('connect_remote', { params, frameChannel })
+          : await invoke('connect_remote_fallback', { params });
         if (!reconnecting || reconnToken !== myReconn) return;
         applyConnectedInfo(info);
         reconnecting = false;
@@ -1105,7 +1107,9 @@ window.addEventListener('DOMContentLoaded', () => {
           initialQuality: quality,
         };
         const frameChannel = createFrameStreamChannel();
-        const info = await invoke('connect_remote', { params, frameChannel });
+        const info = frameChannel
+          ? await invoke('connect_remote', { params, frameChannel })
+          : await invoke('connect_remote_fallback', { params });
         lastConnectParams = params;
         applyConnectedInfo(info);
         recordSavedDevice(connMode, targetStr, $('connToken').value, remoteOs);
