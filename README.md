@@ -1,4 +1,4 @@
-# CopyToDesk — Clean-Room Cross-Platform Remote Desktop (`v1.0.2`)
+# CopyToDesk — Clean-Room Cross-Platform Remote Desktop (`v1.1.0`)
 
 Clean-Room 跨平台远程控制工作台（**Windows / macOS Universal / Linux**），支持零独立显卡纯 CPU 多核并行复合瓦片推流、端到端加密（E2EE）与局域网 P2P 自动直连竞速。
 

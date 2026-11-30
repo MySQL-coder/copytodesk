@@ -127,7 +127,7 @@ async fn perform_e2ee_hello(
         &mut stream,
         MsgType::E2eeInit,
         ChannelId::Control,
-        0,
+        frame_flags::E2EE_V2_KDF,
         1,
         &init_bytes,
     )
@@ -142,7 +142,10 @@ async fn perform_e2ee_hello(
         return Err("远端未响应 E2EE 密钥协商".into());
     }
 
-    let (mut send_c, mut recv_c) = hs.finish(&ack_raw, token).map_err(|e| e.to_string())?;
+    let use_v2_kdf = (ack_hdr.flags & frame_flags::E2EE_V2_KDF) != 0;
+    let (mut send_c, mut recv_c) = hs
+        .finish_with_kdf(&ack_raw, token, use_v2_kdf)
+        .map_err(|e| e.to_string())?;
 
     let hello = HelloPayload {
         client_name: client_name.to_string(),

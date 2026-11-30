@@ -14,10 +14,11 @@ use crate::discovery::{spawn_lan_responder, DISCOVERY_UDP_PORT};
 use crate::input::{create_injector, InputInjector};
 use crate::power::{set_thread_prevent_sleep, SleepInhibitor};
 use ctd_protocol::{
-    frame_flags, read_frame, read_frame_opt_cipher, write_frame, write_frame_opt_cipher, ChannelId,
-    ChatMessagePayload, CursorStatePacket, DownloadChunkReq, FileActionPayload, HelloAckPayload,
-    HelloPayload, KeyEventPacket, MonitorInfo, MonitorSelectAckPayload, MouseEventPacket, MsgType,
-    PrivacyAckPayload, SendCipher, ServerE2eeHandshake, UploadChunkMeta, FILE_CHUNK_SIZE,
+    frame_flags, hmac_sha256, read_frame, read_frame_opt_cipher, write_frame,
+    write_frame_opt_cipher, ChannelId, ChatMessagePayload, CursorStatePacket, DownloadChunkReq,
+    FileActionPayload, HelloAckPayload, HelloPayload, KeyEventPacket, MonitorInfo,
+    MonitorSelectAckPayload, MouseEventPacket, MsgType, PrivacyAckPayload, SendCipher,
+    ServerE2eeHandshake, UploadChunkMeta, FILE_CHUNK_SIZE,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -833,9 +834,15 @@ fn set_relay_status(state: &SharedState, s: impl Into<String>) {
 }
 
 async fn relay_loop(state: Arc<SharedState>, relay_addr: String) {
-    let key_part = compute_ownership_proof(&state.cfg.device_id, &state.cfg.device_secret)
+    let ownership_key_hex = compute_ownership_proof(&state.cfg.device_id, &state.cfg.device_secret);
+    let ownership_key_bytes = ownership_key_hex
+        .as_deref()
+        .and_then(|h| hex::decode(h).ok());
+    let key_part = ownership_key_hex
+        .as_deref()
         .map(|k| format!(" KEY={k}"))
         .unwrap_or_default();
+    let mut use_register2 = ownership_key_bytes.is_some();
 
     while state.running.load(Ordering::Relaxed) {
         let connect_fut = TcpStream::connect(&relay_addr);
@@ -862,20 +869,69 @@ async fn relay_loop(state: Arc<SharedState>, relay_addr: String) {
         } else {
             format!(" LAN={}", state.lan_addrs.join(","))
         };
-        let reg = format!(
-            "REGISTER {} {}{}{}\n",
-            state.cfg.device_id, state.cfg.device_name, lan_part, key_part
-        );
+        let reg = if use_register2 {
+            format!(
+                "REGISTER2 {} {}{}\n",
+                state.cfg.device_id, state.cfg.device_name, lan_part
+            )
+        } else {
+            format!(
+                "REGISTER {} {}{}{}\n",
+                state.cfg.device_id, state.cfg.device_name, lan_part, key_part
+            )
+        };
 
         let mut backoff_secs = 2u64;
         if reader.get_mut().write_all(reg.as_bytes()).await.is_ok() {
             let mut line = String::new();
-            if tokio::time::timeout(Duration::from_secs(6), reader.read_line(&mut line))
+            let mut got_line = tokio::time::timeout(Duration::from_secs(6), reader.read_line(&mut line))
                 .await
                 .ok()
                 .and_then(|r| r.ok())
-                .is_some()
+                .is_some();
+
+            // v1.1.0 Challenge-Response device ownership proof (zero static key replay on reconnect)
+            if got_line && line.trim().starts_with("CHALLENGE ") {
+                let parts: Vec<&str> = line.trim().split_whitespace().collect();
+                let nonce = parts.get(1).copied().unwrap_or("");
+                let mode = parts.get(2).copied().unwrap_or("OWNED");
+                if let (Some(key_bytes), Some(key_hex)) =
+                    (ownership_key_bytes.as_deref(), ownership_key_hex.as_deref())
+                {
+                    let msg = format!("CTD-OWN-v2:{}:{nonce}", state.cfg.device_id);
+                    let mac_hex = hex::encode(hmac_sha256(key_bytes, msg.as_bytes()));
+                    let reply = match mode {
+                        "NEW" => format!("BIND {key_hex} {mac_hex}\n"),
+                        "MIGRATE" => format!("MIGRATE {key_hex} {key_hex} {mac_hex}\n"),
+                        _ => format!("AUTH {mac_hex}\n"),
+                    };
+                    if reader.get_mut().write_all(reply.as_bytes()).await.is_ok() {
+                        line.clear();
+                        got_line = tokio::time::timeout(
+                            Duration::from_secs(6),
+                            reader.read_line(&mut line),
+                        )
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .is_some();
+                    } else {
+                        got_line = false;
+                    }
+                } else {
+                    got_line = false;
+                }
+            } else if got_line
+                && use_register2
+                && line.trim().starts_with("ERR UNKNOWN_CMD")
             {
+                // Older pre-v1.1.0 relay: gracefully downgrade to legacy REGISTER on next reconnect
+                use_register2 = false;
+                backoff_secs = 1;
+                got_line = false;
+            }
+
+            if got_line {
                 let trimmed_resp = line.trim();
                 if trimmed_resp.starts_with("OK REGISTERED") {
                     set_relay_status(&state, "connected");
@@ -969,14 +1025,23 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream, source: Strin
 
     let (mut rx_cipher, tx_cipher, hello) = match first_hdr.msg_type {
         MsgType::E2eeInit => {
-            let Ok((pending_hs, ack_payload)) = ServerE2eeHandshake::begin(&first_payload) else {
+            let use_v2_kdf = (first_hdr.flags & frame_flags::E2EE_V2_KDF) != 0;
+            let Ok((pending_hs, ack_payload)) =
+                ServerE2eeHandshake::begin_with_kdf(&first_payload, use_v2_kdf)
+            else {
+                state.auth_limiter.record_failure(&source);
                 return;
+            };
+            let ack_flags = if use_v2_kdf {
+                frame_flags::E2EE_V2_KDF
+            } else {
+                0
             };
             if write_frame(
                 &mut wr_raw,
                 MsgType::E2eeAck,
                 ChannelId::Control,
-                0,
+                ack_flags,
                 1,
                 &ack_payload,
             )

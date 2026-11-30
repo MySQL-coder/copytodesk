@@ -16,6 +16,7 @@ import argparse
 import asyncio
 import datetime
 import hashlib
+import hmac
 import json
 import os
 import secrets
@@ -164,7 +165,7 @@ async def handle_relay_client(reader: asyncio.StreamReader, writer: asyncio.Stre
             writer.close()
             return
 
-        if cmd == "REGISTER" and len(parts) >= 2:
+        if cmd in ("REGISTER", "REGISTER2") and len(parts) >= 2:
             device_id = parts[1]
             lan_addrs = []
             key_proof = ""
@@ -179,21 +180,90 @@ async def handle_relay_client(reader: asyncio.StreamReader, writer: asyncio.Stre
                     name_parts.append(tok)
             name = " ".join(name_parts) if name_parts else "Host"
 
-            # Anti-Hijack Device Ownership Verification
-            key_hash = hashlib.sha256(key_proof.encode("utf-8")).hexdigest() if key_proof else ""
             existing_owner = device_owners.get(device_id)
-            if existing_owner:
-                if not key_hash or not secrets.compare_digest(existing_owner, key_hash):
+
+            if cmd == "REGISTER2":
+                # v1.1.0 Challenge-Response device ownership proof (zero static key replay on reconnect)
+                nonce = secrets.token_hex(16)
+                if isinstance(existing_owner, dict) and existing_owner.get("v") == 2 and existing_owner.get("hmacKey"):
+                    mode = "OWNED"
+                elif isinstance(existing_owner, str) and existing_owner:
+                    mode = "MIGRATE"
+                else:
+                    mode = "NEW"
+                writer.write(f"CHALLENGE {nonce} {mode}\n".encode("utf-8"))
+                await writer.drain()
+                try:
+                    resp_raw = await asyncio.wait_for(reader.readline(), timeout=8.0)
+                except Exception:
+                    writer.close()
+                    return
+                if not resp_raw:
+                    writer.close()
+                    return
+                rparts = resp_raw.decode("utf-8", errors="replace").strip().split()
+                rcmd = rparts[0].upper() if rparts else ""
+                challenge_msg = f"CTD-OWN-v2:{device_id}:{nonce}".encode("utf-8")
+
+                def verify_hmac_hex(key_hex_str, mac_hex_str):
+                    try:
+                        kb = bytes.fromhex(key_hex_str)
+                        if len(kb) < 16 or len(kb) > 64:
+                            return False
+                        expected = hmac.new(kb, challenge_msg, hashlib.sha256).hexdigest()
+                        return secrets.compare_digest(expected, mac_hex_str.lower())
+                    except Exception:
+                        return False
+
+                ok_auth = False
+                if mode == "OWNED" and rcmd == "AUTH" and len(rparts) >= 2:
+                    ok_auth = verify_hmac_hex(existing_owner["hmacKey"], rparts[1])
+                elif mode == "NEW" and rcmd == "BIND" and len(rparts) >= 3:
+                    new_key_hex, mac_hex = rparts[1], rparts[2]
+                    if verify_hmac_hex(new_key_hex, mac_hex):
+                        device_owners[device_id] = {"v": 2, "hmacKey": new_key_hex.lower()}
+                        save_device_owners(device_owners)
+                        print(f"[Relay] Bound new v2 device ownership: deviceId={device_id}", flush=True)
+                        ok_auth = True
+                elif mode == "MIGRATE" and rcmd == "MIGRATE" and len(rparts) >= 4:
+                    legacy_key, new_key_hex, mac_hex = rparts[1], rparts[2], rparts[3]
+                    legacy_hash = hashlib.sha256(legacy_key.encode("utf-8")).hexdigest()
+                    if secrets.compare_digest(existing_owner, legacy_hash) and verify_hmac_hex(new_key_hex, mac_hex):
+                        device_owners[device_id] = {"v": 2, "hmacKey": new_key_hex.lower()}
+                        save_device_owners(device_owners)
+                        print(f"[Relay] Migrated device ownership to v2: deviceId={device_id}", flush=True)
+                        ok_auth = True
+
+                if not ok_auth:
                     stats["hijackBlocks"] += 1
-                    print(f"[Relay] BLOCKED hijack attempt on owned deviceId={device_id}", flush=True)
+                    print(f"[Relay] BLOCKED REGISTER2 hijack/auth failure on deviceId={device_id} mode={mode}", flush=True)
                     writer.write(b"ERR ALREADY_OWNED\n")
                     await writer.drain()
                     writer.close()
                     return
-            elif key_hash:
-                device_owners[device_id] = key_hash
-                save_device_owners(device_owners)
-                print(f"[Relay] Bound new device ownership: deviceId={device_id}", flush=True)
+            else:
+                # Legacy REGISTER (v1.0.x compatibility)
+                key_hash = hashlib.sha256(key_proof.encode("utf-8")).hexdigest() if key_proof else ""
+                if isinstance(existing_owner, dict):
+                    # Owned by v2 challenge-response: reject static legacy REGISTER hijack
+                    stats["hijackBlocks"] += 1
+                    print(f"[Relay] BLOCKED legacy REGISTER on v2-owned deviceId={device_id}", flush=True)
+                    writer.write(b"ERR ALREADY_OWNED\n")
+                    await writer.drain()
+                    writer.close()
+                    return
+                elif isinstance(existing_owner, str) and existing_owner:
+                    if not key_hash or not secrets.compare_digest(existing_owner, key_hash):
+                        stats["hijackBlocks"] += 1
+                        print(f"[Relay] BLOCKED hijack attempt on owned deviceId={device_id}", flush=True)
+                        writer.write(b"ERR ALREADY_OWNED\n")
+                        await writer.drain()
+                        writer.close()
+                        return
+                elif key_hash:
+                    device_owners[device_id] = key_hash
+                    save_device_owners(device_owners)
+                    print(f"[Relay] Bound new device ownership: deviceId={device_id}", flush=True)
 
             old = hosts.get(device_id)
             if old:
@@ -389,7 +459,7 @@ async def handle_http(reader: asyncio.StreamReader, writer: asyncio.StreamWriter
                 ]
                 writer.write(http_response("200 OK", "application/json", json.dumps({"devices": devs, "privacyProtected": False}).encode("utf-8")))
         elif method == "GET" and path == "/api/health":
-            out = {"status": "ok", "version": "1.0.1", "privacyProtected": not ALLOW_PUBLIC_LIST, "onlineHosts": len(hosts), "ownedDevices": len(device_owners), **stats}
+            out = {"status": "ok", "version": "1.1.0", "privacyProtected": not ALLOW_PUBLIC_LIST, "onlineHosts": len(hosts), "ownedDevices": len(device_owners), **stats}
             writer.write(http_response("200 OK", "application/json", json.dumps(out).encode("utf-8")))
         elif method == "POST" and path.startswith("/api/"):
             # Browser mode is retired: hosts require E2EE, and proxying here meant the relay
@@ -424,8 +494,8 @@ async def main():
 
     relay_srv = await asyncio.start_server(handle_relay_client, args.bind, args.relay_port)
     http_srv = await asyncio.start_server(lambda r, w: handle_http(r, w, args.relay_port), args.bind, args.http_port)
-    print(f"[SignalingRelay-Py v1.0.1] TCP Relay listening on {args.bind}:{args.relay_port} (privacy={not ALLOW_PUBLIC_LIST})", flush=True)
-    print(f"[SignalingRelay-Py v1.0.1] HTTP Web Viewer listening on http://{args.bind}:{args.http_port}", flush=True)
+    print(f"[SignalingRelay-Py v1.1.0] TCP Relay listening on {args.bind}:{args.relay_port} (privacy={not ALLOW_PUBLIC_LIST})", flush=True)
+    print(f"[SignalingRelay-Py v1.1.0] HTTP Web Viewer listening on http://{args.bind}:{args.http_port}", flush=True)
     async with relay_srv, http_srv:
         await asyncio.gather(relay_srv.serve_forever(), http_srv.serve_forever())
 

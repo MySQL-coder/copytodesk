@@ -78,17 +78,22 @@ export function buildHeaderAad(version, msgType, flags, channel, seqId) {
   return aad;
 }
 
-export function deriveE2eeKeys(sharedSecret, clientPub, hostPub, clientSalt, hostSalt, token) {
-  const tokenHash = crypto.createHash('sha256').update(Buffer.from(token, 'utf8')).digest();
-  const ikm = Buffer.concat([sharedSecret, tokenHash]);
+const FLAG_E2EE_V2_KDF = 1 << 4;
+const E2EE_PBKDF2_ITERS = 100000;
+
+export function deriveE2eeKeys(sharedSecret, clientPub, hostPub, clientSalt, hostSalt, token, useV2Kdf = false) {
   const salt = crypto
     .createHash('sha256')
-    .update(Buffer.from('CTD1-E2EE-SALT-v1', 'utf8'))
+    .update(Buffer.from(useV2Kdf ? 'CTD2-E2EE-SALT-v2' : 'CTD1-E2EE-SALT-v1', 'utf8'))
     .update(clientPub)
     .update(hostPub)
     .update(clientSalt)
     .update(hostSalt)
     .digest();
+  const tokenKey = useV2Kdf
+    ? crypto.pbkdf2Sync(Buffer.from(token, 'utf8'), salt, E2EE_PBKDF2_ITERS, 32, 'sha256')
+    : crypto.createHash('sha256').update(Buffer.from(token, 'utf8')).digest();
+  const ikm = Buffer.concat([sharedSecret, tokenKey]);
   const c2hKey = Buffer.from(crypto.hkdfSync('sha256', ikm, salt, Buffer.from('CTD1-E2EE-C2H-KEY', 'utf8'), 32));
   const h2cKey = Buffer.from(crypto.hkdfSync('sha256', ikm, salt, Buffer.from('CTD1-E2EE-H2C-KEY', 'utf8'), 32));
   return { c2hKey, h2cKey };
@@ -145,15 +150,17 @@ if (cfg.selfTest) {
   const hSalt = crypto.randomBytes(16);
   const shared1 = crypto.diffieHellman({ privateKey: cKeys.privateKey, publicKey: hKeys.publicKey });
   const shared2 = crypto.diffieHellman({ privateKey: hKeys.privateKey, publicKey: cKeys.publicKey });
-  const k1 = deriveE2eeKeys(shared1, cPub, hPub, cSalt, hSalt, 'v1-secret');
-  const k2 = deriveE2eeKeys(shared2, cPub, hPub, cSalt, hSalt, 'v1-secret');
-  const tx = new AeadDirectionalCipher(k1.c2hKey, 1);
-  const rx = new AeadDirectionalCipher(k2.c2hKey, 1);
-  const msg = Buffer.from('CopyToDesk v1.0.0 E2EE MCP self-test', 'utf8');
-  const { encFlags, ct } = tx.seal(MSG.HELLO, CH.CONTROL, 0, 2, msg);
-  const opened = rx.open(1, MSG.HELLO, encFlags, CH.CONTROL, 2, ct);
-  if (!opened.equals(msg)) process.exit(1);
-  console.log('[OK] MCP E2EE X25519+HKDF+ChaCha20-Poly1305 self-test passed');
+  for (const useV2 of [false, true]) {
+    const k1 = deriveE2eeKeys(shared1, cPub, hPub, cSalt, hSalt, 'v1-secret', useV2);
+    const k2 = deriveE2eeKeys(shared2, cPub, hPub, cSalt, hSalt, 'v1-secret', useV2);
+    const tx = new AeadDirectionalCipher(k1.c2hKey, 1);
+    const rx = new AeadDirectionalCipher(k2.c2hKey, 1);
+    const msg = Buffer.from(`CopyToDesk v1.1.0 E2EE MCP self-test (v2=${useV2})`, 'utf8');
+    const { encFlags, ct } = tx.seal(MSG.HELLO, CH.CONTROL, 0, 2, msg);
+    const opened = rx.open(1, MSG.HELLO, encFlags, CH.CONTROL, 2, ct);
+    if (!opened.equals(msg)) process.exit(1);
+  }
+  console.log('[OK] MCP E2EE X25519+PBKDF2/HKDF+ChaCha20-Poly1305 (v1 & v2) self-test passed');
   process.exit(0);
 }
 
@@ -191,8 +198,9 @@ class HostClient {
     const clientSalt = crypto.randomBytes(16);
     const initPayload = Buffer.concat([clientPub, clientSalt]);
 
+    this.lastE2eeAckFlags = 0;
     const e2eeAckWaiter = this.waitFor(MSG.E2EE_ACK, 6000);
-    this.sendRawFrame(MSG.E2EE_INIT, CH.CONTROL, initPayload);
+    this.sendRawFrame(MSG.E2EE_INIT, CH.CONTROL, initPayload, FLAG_E2EE_V2_KDF);
     const ackRaw = await e2eeAckWaiter;
     if (ackRaw.length < 48) {
       throw new Error('Truncated E2EE_ACK from Host');
@@ -205,7 +213,8 @@ class HostClient {
       type: 'spki',
     });
     const sharedSecret = crypto.diffieHellman({ privateKey, publicKey: hostKeyObj });
-    const { c2hKey, h2cKey } = deriveE2eeKeys(sharedSecret, clientPub, hostPub, clientSalt, hostSalt, cfg.token);
+    const useV2 = (this.lastE2eeAckFlags & FLAG_E2EE_V2_KDF) !== 0;
+    const { c2hKey, h2cKey } = deriveE2eeKeys(sharedSecret, clientPub, hostPub, clientSalt, hostSalt, cfg.token, useV2);
     this.sendCipher = new AeadDirectionalCipher(c2hKey, 1);
     this.recvCipher = new AeadDirectionalCipher(h2cKey, 2);
 
@@ -363,6 +372,9 @@ class HostClient {
         return;
       }
 
+      if (type === MSG.E2EE_ACK) {
+        this.lastE2eeAckFlags = flags;
+      }
       const list = this.waiters.get(type);
       if (list && list.length > 0) {
         const w = list.shift();

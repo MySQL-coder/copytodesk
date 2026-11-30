@@ -153,6 +153,7 @@ pub mod frame_flags {
     pub const LOSSLESS_REFINEMENT: u8 = 1 << 1;
     pub const COMPRESSED: u8 = 1 << 2;
     pub const ENCRYPTED: u8 = 1 << 3;
+    pub const E2EE_V2_KDF: u8 = 1 << 4;
 }
 
 pub mod key_mod_flags {
@@ -311,6 +312,80 @@ impl RecvCipher {
     }
 }
 
+pub const E2EE_PBKDF2_ITERS: u32 = 100_000;
+
+/// Standard RFC 2104 HMAC-SHA256 (zero extra crate dependencies).
+pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let digest = Sha256::digest(key);
+        k_block[..32].copy_from_slice(&digest);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(&ipad);
+    inner.update(msg);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(&opad);
+    outer.update(&inner_hash);
+    outer.finalize().into()
+}
+
+/// Standard RFC 2898 PBKDF2-HMAC-SHA256 (32-byte derived key, block index 1).
+pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    let mut k_block = [0u8; 64];
+    if password.len() > 64 {
+        let digest = Sha256::digest(password);
+        k_block[..32].copy_from_slice(&digest);
+    } else {
+        k_block[..password.len()].copy_from_slice(password);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    let mut inner_base = Sha256::new();
+    inner_base.update(&ipad);
+    let mut outer_base = Sha256::new();
+    outer_base.update(&opad);
+
+    let mut first_inner = inner_base.clone();
+    first_inner.update(salt);
+    first_inner.update(&1u32.to_be_bytes());
+    let first_inner_hash = first_inner.finalize();
+
+    let mut first_outer = outer_base.clone();
+    first_outer.update(&first_inner_hash);
+    let mut u: [u8; 32] = first_outer.finalize().into();
+    let mut acc = u;
+
+    for _ in 1..iterations.max(1) {
+        let mut h_in = inner_base.clone();
+        h_in.update(&u);
+        let h_in_res = h_in.finalize();
+        let mut h_out = outer_base.clone();
+        h_out.update(&h_in_res);
+        u = h_out.finalize().into();
+        for j in 0..32 {
+            acc[j] ^= u[j];
+        }
+    }
+    acc
+}
+
 fn derive_directional_ciphers(
     shared_secret: &[u8; 32],
     client_pub: &[u8; 32],
@@ -319,19 +394,29 @@ fn derive_directional_ciphers(
     host_salt: &[u8; 16],
     token: &str,
     is_client: bool,
+    use_v2_kdf: bool,
 ) -> (SendCipher, RecvCipher) {
-    let token_hash = Sha256::digest(token.as_bytes());
-    let mut ikm = [0u8; 64];
-    ikm[0..32].copy_from_slice(shared_secret);
-    ikm[32..64].copy_from_slice(&token_hash);
-
     let mut salt_hasher = Sha256::new();
-    salt_hasher.update(b"CTD1-E2EE-SALT-v1");
+    if use_v2_kdf {
+        salt_hasher.update(b"CTD2-E2EE-SALT-v2");
+    } else {
+        salt_hasher.update(b"CTD1-E2EE-SALT-v1");
+    }
     salt_hasher.update(client_pub);
     salt_hasher.update(host_pub);
     salt_hasher.update(client_salt);
     salt_hasher.update(host_salt);
     let salt = salt_hasher.finalize();
+
+    let token_key: [u8; 32] = if use_v2_kdf {
+        pbkdf2_hmac_sha256(token.as_bytes(), &salt, E2EE_PBKDF2_ITERS)
+    } else {
+        Sha256::digest(token.as_bytes()).into()
+    };
+
+    let mut ikm = [0u8; 64];
+    ikm[0..32].copy_from_slice(shared_secret);
+    ikm[32..64].copy_from_slice(&token_key);
 
     let hk = Hkdf::<Sha256>::new(Some(&salt), &ikm);
     let mut c2h_key = [0u8; 32];
@@ -405,6 +490,15 @@ impl E2eeClientHandshake {
         ack_payload: &[u8],
         token: &str,
     ) -> Result<(SendCipher, RecvCipher), ProtocolError> {
+        self.finish_with_kdf(ack_payload, token, false)
+    }
+
+    pub fn finish_with_kdf(
+        self,
+        ack_payload: &[u8],
+        token: &str,
+        use_v2_kdf: bool,
+    ) -> Result<(SendCipher, RecvCipher), ProtocolError> {
         if ack_payload.len() < E2EE_HANDSHAKE_LEN {
             return Err(ProtocolError::Truncated("E2eeAck"));
         }
@@ -415,6 +509,9 @@ impl E2eeClientHandshake {
 
         let peer = PublicKey::from(host_pub);
         let shared = self.secret.diffie_hellman(&peer);
+        if !shared.was_contributory() {
+            return Err(ProtocolError::CryptoAuthFailed);
+        }
         Ok(derive_directional_ciphers(
             shared.as_bytes(),
             &self.client_pub,
@@ -423,6 +520,7 @@ impl E2eeClientHandshake {
             &host_salt,
             token,
             true,
+            use_v2_kdf,
         ))
     }
 }
@@ -433,10 +531,18 @@ pub struct ServerE2eeHandshake {
     host_pub: [u8; 32],
     client_salt: [u8; 16],
     host_salt: [u8; 16],
+    use_v2_kdf: bool,
 }
 
 impl ServerE2eeHandshake {
     pub fn begin(init_payload: &[u8]) -> Result<(Self, [u8; E2EE_HANDSHAKE_LEN]), ProtocolError> {
+        Self::begin_with_kdf(init_payload, false)
+    }
+
+    pub fn begin_with_kdf(
+        init_payload: &[u8],
+        use_v2_kdf: bool,
+    ) -> Result<(Self, [u8; E2EE_HANDSHAKE_LEN]), ProtocolError> {
         if init_payload.len() < E2EE_HANDSHAKE_LEN {
             return Err(ProtocolError::Truncated("E2eeInit"));
         }
@@ -452,6 +558,9 @@ impl ServerE2eeHandshake {
 
         let peer = PublicKey::from(client_pub);
         let shared = secret.diffie_hellman(&peer);
+        if !shared.was_contributory() {
+            return Err(ProtocolError::CryptoAuthFailed);
+        }
 
         let mut ack_payload = [0u8; E2EE_HANDSHAKE_LEN];
         ack_payload[0..32].copy_from_slice(&host_pub);
@@ -464,6 +573,7 @@ impl ServerE2eeHandshake {
                 host_pub,
                 client_salt,
                 host_salt,
+                use_v2_kdf,
             },
             ack_payload,
         ))
@@ -483,6 +593,7 @@ impl ServerE2eeHandshake {
             &self.host_salt,
             candidate_token,
             false,
+            self.use_v2_kdf,
         );
         let pt = recv_c.open(hdr, ciphertext)?;
         Ok((send_c, recv_c, pt))
@@ -501,6 +612,7 @@ pub fn accept_e2ee_server(
         &hs.client_salt,
         &hs.host_salt,
         token,
+        false,
         false,
     );
     Ok((ack_payload, send_c, recv_c))
@@ -1094,5 +1206,65 @@ mod tests {
             visible: 1,
         };
         assert_eq!(CursorStatePacket::deserialize(&cur.serialize()).unwrap(), cur);
+    }
+
+    #[test]
+    fn pbkdf2_hmac_sha256_matches_rfc6070_vectors() {
+        let to_hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let dk1 = pbkdf2_hmac_sha256(b"password", b"salt", 1);
+        assert_eq!(
+            to_hex(&dk1),
+            "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+        );
+        let dk2 = pbkdf2_hmac_sha256(b"password", b"salt", 2);
+        assert_eq!(
+            to_hex(&dk2),
+            "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+        );
+    }
+
+    #[test]
+    fn e2ee_v2_pbkdf2_handshake_and_low_order_key_rejection() {
+        // Low-order all-zero X25519 public key must be rejected
+        let zero_init = [0u8; E2EE_HANDSHAKE_LEN];
+        assert!(ServerE2eeHandshake::begin_with_kdf(&zero_init, true).is_err());
+
+        // Full v2 PBKDF2-HMAC-SHA256 handshake roundtrip
+        let (c_hs, c_init) = E2eeClientHandshake::new();
+        let (srv_pending, srv_ack) = ServerE2eeHandshake::begin_with_kdf(&c_init, true).unwrap();
+        let (mut c_tx, mut c_rx) = c_hs
+            .finish_with_kdf(&srv_ack, "S3cure-P@ss!", true)
+            .unwrap();
+        let (cf, cct) = c_tx
+            .seal(MsgType::Hello, ChannelId::Control, 0, 1, b"v2-hello-secret")
+            .unwrap();
+        let chdr = FrameHeader {
+            version: PROTOCOL_VERSION,
+            msg_type: MsgType::Hello,
+            flags: cf,
+            channel: 0,
+            payload_len: cct.len() as u32,
+            seq_id: 1,
+        };
+        assert!(srv_pending
+            .try_open_first_frame("wrong-pass", &chdr, &cct)
+            .is_err());
+        let (mut s_tx, _, opened) = srv_pending
+            .try_open_first_frame("S3cure-P@ss!", &chdr, &cct)
+            .unwrap();
+        assert_eq!(opened, b"v2-hello-secret");
+
+        let (sf, sct) = s_tx
+            .seal(MsgType::HelloAck, ChannelId::Control, 0, 2, b"v2-ack")
+            .unwrap();
+        let shdr = FrameHeader {
+            version: PROTOCOL_VERSION,
+            msg_type: MsgType::HelloAck,
+            flags: sf,
+            channel: 0,
+            payload_len: sct.len() as u32,
+            seq_id: 2,
+        };
+        assert_eq!(c_rx.open(&shdr, &sct).unwrap(), b"v2-ack");
     }
 }
