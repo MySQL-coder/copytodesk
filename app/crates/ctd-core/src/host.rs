@@ -5,17 +5,19 @@
 //! - Active session audit list + instant `kick_viewers()` owner override
 //! - Anti-hijack Relay ownership proof + sliding-window brute-force limiter + chunked file transfer
 
+use crate::audio::{is_audio_loopback_supported, spawn_audio_loopback};
 use crate::capture::{create_capturer, now_us};
 use crate::clipboard;
 use crate::codec::{downsample_rgba_crisp, encode_full_screenshot, CompoundTileEncoder};
 use crate::cursor;
+use crate::discovery::{spawn_lan_responder, DISCOVERY_UDP_PORT};
 use crate::input::{create_injector, InputInjector};
 use crate::power::{set_thread_prevent_sleep, SleepInhibitor};
 use ctd_protocol::{
     read_frame, read_frame_opt_cipher, write_frame, write_frame_opt_cipher, ChannelId,
     CursorStatePacket, DownloadChunkReq, FileActionPayload, HelloAckPayload, HelloPayload,
-    KeyEventPacket, MonitorInfo, MonitorSelectAckPayload, MouseEventPacket, MsgType, SendCipher,
-    ServerE2eeHandshake, UploadChunkMeta, FILE_CHUNK_SIZE,
+    KeyEventPacket, MonitorInfo, MonitorSelectAckPayload, MouseEventPacket, MsgType,
+    PrivacyAckPayload, SendCipher, ServerE2eeHandshake, UploadChunkMeta, FILE_CHUNK_SIZE,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -23,7 +25,9 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, UdpSocket};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU8, AtomicUsize, Ordering,
+};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -95,6 +99,12 @@ pub struct HostConfig {
     pub prevent_sleep: bool,
     #[serde(default = "default_true")]
     pub auto_clipboard_sync: bool,
+    #[serde(default = "default_true")]
+    pub allow_audio: bool,
+    #[serde(default = "default_true")]
+    pub allow_privacy_mode: bool,
+    #[serde(default = "default_true")]
+    pub lan_discovery: bool,
 }
 
 impl Default for HostConfig {
@@ -116,9 +126,14 @@ impl Default for HostConfig {
             exec_allowlist: vec!["echo".into(), "hostname".into(), "whoami".into()],
             prevent_sleep: true,
             auto_clipboard_sync: true,
+            allow_audio: true,
+            allow_privacy_mode: true,
+            lan_discovery: true,
         }
     }
 }
+
+pub type PrivacyCallback = Arc<dyn Fn(bool) -> Result<bool, String> + Send + Sync>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -138,6 +153,8 @@ pub struct HostStatus {
     pub exec_enabled: bool,
     pub file_root: String,
     pub prevent_sleep: bool,
+    pub privacy_active: bool,
+    pub audio_supported: bool,
 }
 
 /// Sliding-window brute-force rate limiter (max 5 failed attempts in 60s -> 15s cooldown).
@@ -242,12 +259,18 @@ struct SharedState {
     frame_tx: broadcast::Sender<(u8, Vec<u8>)>,
     cursor_tx: broadcast::Sender<[u8; 6]>,
     clipboard_tx: broadcast::Sender<Vec<u8>>,
+    audio_tx: broadcast::Sender<Vec<u8>>,
+    audio_listeners: Arc<AtomicUsize>,
+    audio_supported: bool,
+    privacy_active: AtomicBool,
+    privacy_cb: std::sync::RwLock<Option<PrivacyCallback>>,
     force_keyframe: AtomicBool,
     stream_max_w: AtomicU32,
     stream_quality: AtomicU8,
-    running: AtomicBool,
+    running: Arc<AtomicBool>,
     cap_thread: std::sync::OnceLock<std::thread::Thread>,
-    stop_notify: Notify,
+    audio_thread: std::sync::OnceLock<std::thread::Thread>,
+    stop_notify: Arc<Notify>,
     kick_notify: Notify,
 }
 
@@ -256,6 +279,26 @@ impl SharedState {
         if let Some(t) = self.cap_thread.get() {
             t.unpark();
         }
+    }
+
+    fn wake_audio(&self) {
+        if let Some(t) = self.audio_thread.get() {
+            t.unpark();
+        }
+    }
+}
+
+fn apply_privacy_state(state: &SharedState, want: bool) -> Result<bool, String> {
+    let cb_opt = state.privacy_cb.read().ok().and_then(|g| g.clone());
+    if let Some(cb) = cb_opt {
+        let applied = cb(want)?;
+        state.privacy_active.store(applied, Ordering::Release);
+        Ok(applied)
+    } else if !want {
+        state.privacy_active.store(false, Ordering::Release);
+        Ok(false)
+    } else {
+        Err("当前环境不支持物理隐私屏遮罩".into())
     }
 }
 
@@ -316,6 +359,11 @@ impl HostHandle {
         let (frame_tx, _) = broadcast::channel(3);
         let (cursor_tx, _) = broadcast::channel(16);
         let (clipboard_tx, _) = broadcast::channel(8);
+        let (audio_tx, _) = broadcast::channel(16);
+        let audio_listeners = Arc::new(AtomicUsize::new(0));
+        let audio_supported = is_audio_loopback_supported(cfg.force_synthetic);
+        let running = Arc::new(AtomicBool::new(true));
+        let stop_notify = Arc::new(Notify::new());
         let sleep_inhibitor = SleepInhibitor::acquire(cfg.prevent_sleep && !cfg.force_synthetic);
 
         let initial_relay_status = if cfg.relay_addr.as_deref().unwrap_or("").is_empty() {
@@ -347,12 +395,43 @@ impl HostHandle {
             frame_tx,
             cursor_tx,
             clipboard_tx,
+            audio_tx: audio_tx.clone(),
+            audio_listeners: audio_listeners.clone(),
+            audio_supported,
+            privacy_active: AtomicBool::new(false),
+            privacy_cb: std::sync::RwLock::new(None),
             force_keyframe: AtomicBool::new(true),
-            running: AtomicBool::new(true),
+            running: running.clone(),
             cap_thread: std::sync::OnceLock::new(),
-            stop_notify: Notify::new(),
+            audio_thread: std::sync::OnceLock::new(),
+            stop_notify: stop_notify.clone(),
             kick_notify: Notify::new(),
         });
+
+        if cfg.allow_audio && audio_supported {
+            let aud_th = spawn_audio_loopback(
+                running,
+                audio_listeners,
+                audio_tx,
+                cfg.force_synthetic,
+            );
+            let _ = state.audio_thread.set(aud_th);
+        }
+
+        if cfg.lan_discovery && !cfg.force_synthetic && !cfg.bind_addr.starts_with("127.") {
+            let port = cfg
+                .bind_addr
+                .rsplit_once(':')
+                .and_then(|(_, p)| p.parse::<u16>().ok())
+                .unwrap_or(19800);
+            spawn_lan_responder(
+                port,
+                DISCOVERY_UDP_PORT,
+                cfg.device_id.clone(),
+                cfg.device_name.clone(),
+                stop_notify,
+            );
+        }
 
         // 1. Capture + Multi-Monitor Switch + Cursor Delta + Incremental Tile Encode loop
         let cap_state = state.clone();
@@ -586,7 +665,19 @@ impl HostHandle {
             exec_enabled: self.state.cfg.allow_exec,
             file_root: self.state.cfg.file_root.to_string_lossy().to_string(),
             prevent_sleep: self.state.cfg.prevent_sleep,
+            privacy_active: self.state.privacy_active.load(Ordering::Relaxed),
+            audio_supported: self.state.audio_supported && self.state.cfg.allow_audio,
         }
+    }
+
+    pub fn set_privacy_handler(&self, cb: PrivacyCallback) {
+        if let Ok(mut g) = self.state.privacy_cb.write() {
+            *g = Some(cb);
+        }
+    }
+
+    pub fn set_privacy_mode(&self, enabled: bool) -> Result<bool, String> {
+        apply_privacy_state(&self.state, enabled)
     }
 
     pub fn push_clipboard_text(&self, text: &str) {
@@ -600,15 +691,18 @@ impl HostHandle {
     }
 
     pub fn kick_viewers(&self) {
+        let _ = apply_privacy_state(&self.state, false);
         self.state.kick_notify.notify_waiters();
     }
 
     pub fn stop(&self) {
         self.state.running.store(false, Ordering::Release);
+        let _ = apply_privacy_state(&self.state, false);
         if let Ok(mut g) = self.state.sleep_guard.lock() {
             let _ = g.take();
         }
         self.state.wake_capturer();
+        self.state.wake_audio();
         self.state.kick_notify.notify_waiters();
         self.state.stop_notify.notify_waiters();
     }
@@ -829,7 +923,9 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream) {
         codec_probe: serde_json::json!({
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
-            "e2ee": is_e2ee
+            "e2ee": is_e2ee,
+            "audioSupported": state.audio_supported && state.cfg.allow_audio,
+            "privacySupported": state.cfg.allow_privacy_mode
         }),
         monitors,
         active_monitor: state.active_monitor.load(Ordering::Relaxed),
@@ -848,6 +944,9 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream) {
 
     let mut rx_vid = state.frame_tx.subscribe();
     let mut rx_cur = state.cursor_tx.subscribe();
+    let mut rx_aud = state.audio_tx.subscribe();
+    let session_audio = Arc::new(AtomicBool::new(false));
+    let session_audio_push = session_audio.clone();
     let mut rx_clip_opt = if hello.supports_clip_push {
         Some(state.clipboard_tx.subscribe())
     } else {
@@ -863,6 +962,15 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream) {
             tokio::select! {
                 _ = st_push.stop_notify.notified() => break,
                 _ = st_push.kick_notify.notified() => break,
+                aud_res = rx_aud.recv() => {
+                    if let Ok(aud_bytes) = aud_res {
+                        if session_audio_push.load(Ordering::Acquire) {
+                            if send_locked(&wr_push, MsgType::AudioFrame, ChannelId::Audio, 0, &aud_bytes).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
                 clip_res = async {
                     match rx_clip_opt.as_mut() {
                         Some(rx) => rx.recv().await,
@@ -1157,13 +1265,74 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream) {
                     send_locked(&wr, MsgType::ExecResp, ChannelId::Control, 0, resp.as_bytes())
                         .await;
             }
+            MsgType::AudioControl => {
+                let want =
+                    !payload.is_empty() && payload[0] != 0 && state.cfg.allow_audio && state.audio_supported;
+                let prev = session_audio.swap(want, Ordering::AcqRel);
+                if want && !prev {
+                    state.audio_listeners.fetch_add(1, Ordering::AcqRel);
+                    state.wake_audio();
+                } else if !want && prev {
+                    let _ = state
+                        .audio_listeners
+                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                            Some(v.saturating_sub(1))
+                        });
+                }
+            }
+            MsgType::PrivacyControl => {
+                let want = !payload.is_empty() && payload[0] != 0;
+                let ack = if want && !state.cfg.allow_privacy_mode {
+                    PrivacyAckPayload {
+                        ok: false,
+                        enabled: state.privacy_active.load(Ordering::Relaxed),
+                        message: "被控端已关闭远程隐私屏权限".into(),
+                    }
+                } else {
+                    match apply_privacy_state(&state, want) {
+                        Ok(en) => PrivacyAckPayload {
+                            ok: true,
+                            enabled: en,
+                            message: String::new(),
+                        },
+                        Err(err) => PrivacyAckPayload {
+                            ok: false,
+                            enabled: state.privacy_active.load(Ordering::Relaxed),
+                            message: err,
+                        },
+                    }
+                };
+                if let Ok(bytes) = serde_json::to_vec(&ack) {
+                    let _ = send_locked(
+                        &wr,
+                        MsgType::PrivacyControlAck,
+                        ChannelId::Control,
+                        0,
+                        &bytes,
+                    )
+                    .await;
+                }
+            }
             _ => {}
         }
     }
 
     push_task.abort();
-    if let Ok(mut sg) = state.active_sessions.write() {
+    if session_audio.swap(false, Ordering::AcqRel) {
+        let _ = state
+            .audio_listeners
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                Some(v.saturating_sub(1))
+            });
+    }
+    let no_sessions_left = if let Ok(mut sg) = state.active_sessions.write() {
         sg.remove(&session_id);
+        sg.is_empty()
+    } else {
+        true
+    };
+    if no_sessions_left {
+        let _ = apply_privacy_state(&state, false);
     }
 }
 

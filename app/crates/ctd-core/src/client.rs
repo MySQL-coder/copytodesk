@@ -9,8 +9,8 @@ use ctd_protocol::{
     connect_via_relay, frame_flags, lookup_lan_via_relay, read_frame, read_frame_opt_cipher,
     write_frame, write_frame_opt_cipher, ChannelId, CursorStatePacket, DownloadChunkReq,
     E2eeClientHandshake, FileActionPayload, HelloAckPayload, HelloPayload, KeyEventPacket,
-    MonitorSelectAckPayload, MouseEventPacket, MsgType, RecvCipher, SendCipher, TileEncoding,
-    UploadChunkMeta, VideoTileFramePacket, FILE_CHUNK_SIZE,
+    MonitorSelectAckPayload, MouseEventPacket, MsgType, PrivacyAckPayload, RecvCipher, SendCipher,
+    TileEncoding, UploadChunkMeta, VideoTileFramePacket, FILE_CHUNK_SIZE,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -214,9 +214,10 @@ impl RemoteClient {
         })
     }
 
-    pub async fn connect_streaming<F, C, R, P, D>(
+    pub async fn connect_streaming<F, A, C, R, P, D>(
         params: &ConnectParams,
         on_raw_frame: F,
+        on_raw_audio: A,
         on_cursor: C,
         on_rtt: R,
         on_clipboard: P,
@@ -224,6 +225,7 @@ impl RemoteClient {
     ) -> Result<Self, String>
     where
         F: Fn(Vec<u8>) + Send + Sync + 'static,
+        A: Fn(Vec<u8>) + Send + Sync + 'static,
         C: Fn(CursorPushEvent) + Send + Sync + 'static,
         R: Fn(f64) + Send + Sync + 'static,
         P: Fn(String) + Send + Sync + 'static,
@@ -349,6 +351,11 @@ impl RemoteClient {
                             on_clipboard(txt);
                         }
                     }
+                    MsgType::AudioFrame => {
+                        if payload.len() >= 12 {
+                            on_raw_audio(payload);
+                        }
+                    }
                     MsgType::Pong if payload.len() >= 8 => {
                         let sent = u64::from_le_bytes(payload[0..8].try_into().unwrap());
                         let now = now_us();
@@ -447,6 +454,27 @@ impl RemoteClient {
         p[0..2].copy_from_slice(&max_w.to_le_bytes());
         p[2] = quality;
         self.send_fast(MsgType::RequestKeyFrame, ChannelId::Control, p)
+    }
+
+    pub fn set_audio_enabled(&self, enabled: bool) -> Result<(), String> {
+        self.send_fast(
+            MsgType::AudioControl,
+            ChannelId::Audio,
+            vec![if enabled { 1 } else { 0 }],
+        )
+    }
+
+    pub async fn set_privacy_mode(&self, enabled: bool) -> Result<PrivacyAckPayload, String> {
+        let resp = self
+            .request_rpc(
+                MsgType::PrivacyControl,
+                MsgType::PrivacyControlAck,
+                ChannelId::Control,
+                vec![if enabled { 1 } else { 0 }],
+                5000,
+            )
+            .await?;
+        serde_json::from_slice(&resp).map_err(|e| e.to_string())
     }
 
     pub async fn select_monitor(&self, index: u16) -> Result<MonitorSelectAckPayload, String> {
@@ -913,8 +941,17 @@ mod tests {
             exec_allowlist: vec!["echo".into()],
             prevent_sleep: false,
             auto_clipboard_sync: false,
+            allow_audio: true,
+            allow_privacy_mode: true,
+            lan_discovery: false,
         };
         let host = HostHandle::start(cfg).await.unwrap();
+        let privacy_flag = Arc::new(AtomicBool::new(false));
+        let privacy_flag_cb = privacy_flag.clone();
+        host.set_privacy_handler(Arc::new(move |en| {
+            privacy_flag_cb.store(en, Ordering::Release);
+            Ok(en)
+        }));
         let addr = host.status().bind_addr;
 
         // 1. Wrong password must fail E2EE auth
@@ -928,7 +965,7 @@ mod tests {
             initial_quality: Some(60),
         };
         assert!(
-            RemoteClient::connect_streaming(&bad_params, |_| {}, |_| {}, |_| {}, |_| {}, |_| {})
+            RemoteClient::connect_streaming(&bad_params, |_| {}, |_| {}, |_| {}, |_| {}, |_| {}, |_| {})
                 .await
                 .is_err()
         );
@@ -945,11 +982,20 @@ mod tests {
         let clip_pushed_cb = clip_pushed.clone();
         let got_raw_frame = Arc::new(AtomicBool::new(false));
         let got_raw_cb = got_raw_frame.clone();
+        let got_audio_frame = Arc::new(AtomicBool::new(false));
+        let got_audio_cb = got_audio_frame.clone();
         let client = RemoteClient::connect_streaming(
             &perm_params,
             move |raw| {
                 if RemoteClient::decode_raw_frame_to_event(&raw).is_some() {
                     got_raw_cb.store(true, Ordering::Release);
+                }
+            },
+            move |aud| {
+                if let Ok(pkt) = ctd_protocol::AudioFramePacket::deserialize(&aud) {
+                    if crate::audio::decode_ima_adpcm(&pkt).len() == 960 {
+                        got_audio_cb.store(true, Ordering::Release);
+                    }
                 }
             },
             |_| {},
@@ -1033,7 +1079,22 @@ mod tests {
         assert_eq!(clip_pushed.lock().await.as_str(), "auto-copied-on-remote-v080");
         assert!(got_raw_frame.load(Ordering::Acquire));
 
-        // 6. Kicking viewers from Host triggers remote disconnect callback immediately
+        // 5c. On-demand E2EE IMA-ADPCM audio stream + Privacy Curtain toggle & auto-reset on kick
+        client.set_audio_enabled(true).unwrap();
+        let priv_ack = client.set_privacy_mode(true).await.unwrap();
+        assert!(priv_ack.ok && priv_ack.enabled);
+        assert!(privacy_flag.load(Ordering::Acquire));
+        assert!(host.status().privacy_active);
+
+        for _ in 0..30 {
+            if got_audio_frame.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(got_audio_frame.load(Ordering::Acquire));
+
+        // 6. Kicking viewers from Host triggers remote disconnect callback AND auto-clears privacy curtain
         host.kick_viewers();
         for _ in 0..20 {
             if disc_fired.load(Ordering::Acquire) {
@@ -1042,6 +1103,8 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(disc_fired.load(Ordering::Acquire));
+        assert!(!privacy_flag.load(Ordering::Acquire));
+        assert!(!host.status().privacy_active);
 
         client.disconnect();
         host.stop();

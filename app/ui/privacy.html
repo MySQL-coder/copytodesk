@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>CopyToDesk Privacy Screen</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+  html, body {
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    background: #030712;
+    color: #94a3b8;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .panel {
+    text-align: center;
+    padding: 36px 44px;
+    border-radius: 18px;
+    background: rgba(15, 23, 42, 0.72);
+    border: 1px solid rgba(148, 163, 184, 0.16);
+    max-width: 540px;
+  }
+  .badge {
+    display: inline-block;
+    padding: 5px 14px;
+    border-radius: 999px;
+    background: rgba(56, 189, 248, 0.14);
+    color: #7dd3fc;
+    font-size: 13px;
+    font-weight: 600;
+    margin-bottom: 16px;
+  }
+  h1 {
+    font-size: 22px;
+    color: #e2e8f0;
+    margin-bottom: 10px;
+    font-weight: 600;
+  }
+  p {
+    font-size: 13.5px;
+    line-height: 1.7;
+    color: #64748b;
+  }
+</style>
+</head>
+<body>
+  <div class="panel">
+    <div class="badge">🔒 CopyToDesk 隐私屏防窥保护中</div>
+    <h1>当前主机正在远程受控办公</h1>
+    <p>
+      物理显示器画面已开启防窥遮蔽。<br />
+      远控连接结束时将自动恢复本地屏幕；本机用户也可随时右键系统托盘图标选择「恢复本地屏幕显示」或「一键断开当前远控会话」。
+    </p>
+  </div>
+</body>
+</html>

@@ -278,6 +278,9 @@
   .viewer-bar .pill-btn.active {
     background: rgba(16, 185, 129, 0.22); border-color: rgba(52, 211, 153, 0.55); color: #6ee7b7;
   }
+  .viewer-bar .pill-btn.recording {
+    background: rgba(239, 68, 68, 0.28); border-color: rgba(248, 113, 113, 0.68); color: #fecaca;
+  }
   .viewer-bar input {
     height: 28px; border-radius: 7px; border: 1px solid rgba(255,255,255,.15);
     background: rgba(255,255,255,.07); color: #fff; padding: 0 9px; font-size: 12px; width: 145px; outline: none;
@@ -496,14 +499,24 @@
       </div>
 
       <div style="display:flex;margin-top:12px;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
-        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:var(--text-2)">
-          <input type="checkbox" id="connSavePwd" checked style="width:14px;height:14px" />
-          <span>连接成功后保存至「最近连接设备簿」（含访问密码）</span>
-        </label>
+        <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+          <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:var(--text-2)">
+            <input type="checkbox" id="connSavePwd" checked style="width:14px;height:14px" />
+            <span>连接成功后保存至「最近连接设备簿」（含访问密码）</span>
+          </label>
+          <button id="btnScanLan" type="button" class="btn xs ghost">📡 扫描局域网设备</button>
+        </div>
         <div id="relayQuickBar" style="display:none;align-items:center;gap:10px">
           <span style="font-size:12px;color:var(--text-2)">中继：<strong id="relayAddrPreview">38.34.13.214:19901</strong></span>
           <button id="btnRefreshDevs" class="btn xs ghost">中继状态</button>
         </div>
+      </div>
+
+      <div id="lanDiscWrap" class="book-section" style="display:none">
+        <div class="book-head">
+          <span id="lanDiscTitle">📡 局域网已发现在线伙伴（免中继极速直连）</span>
+        </div>
+        <div id="lanDiscGrid" class="book-grid"></div>
       </div>
 
       <div id="savedBookWrap" class="book-section" style="display:none">
@@ -536,6 +549,10 @@
       </select>
 
       <button id="btnScaleMode" class="pill-btn" title="切换画面自适应窗口或 1:1 原始像素">🔍 自适应</button>
+      <button id="btnAudioToggle" type="button" class="pill-btn" title="实时收听远端桌面系统声音 (IMA-ADPCM 低延迟加密回传)">🔇 声音: 关</button>
+      <button id="btnPrivacyToggle" type="button" class="pill-btn" title="开启远端物理显示器防窥隐私屏遮罩（断开远控自动恢复显示）">🕶 隐私屏: 关</button>
+      <button id="btnAutoLock" type="button" class="pill-btn" title="点击断开连接时自动锁定远端操作系统屏幕">🔒 断开锁屏: 关</button>
+      <button id="btnRecordSession" type="button" class="pill-btn" title="将当前远控画面与系统声音实时录制成 WebM 视频保存至本机">⏺ 录制</button>
       <button id="btnKeyMap" class="pill-btn" title="跨系统自动将 Ctrl+C/V/A/Z/S 映射为 macOS Command 键并自动同步系统剪贴板">⌘ Ctrl↔Cmd: 关</button>
       <button id="btnScrollDir" class="pill-btn" title="切换滚轮/触控板滚动方向（适配 Windows ↔ macOS 自然滚动习惯）">⇅ 滚轮正向</button>
 
@@ -746,6 +763,18 @@
         <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
           <input type="checkbox" id="hostAutoClipSync" checked style="width:16px;height:16px" />
           <span>远端复制文本时无感自动回传同步至本机剪贴板（含鼠标右键复制）</span>
+        </label>
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
+          <input type="checkbox" id="hostAllowAudio" checked style="width:16px;height:16px" />
+          <span>允许远控端收听本机系统声音 (Windows WASAPI / Linux PulseAudio)</span>
+        </label>
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
+          <input type="checkbox" id="hostAllowPrivacy" checked style="width:16px;height:16px" />
+          <span>允许远控端开启本机防窥隐私屏遮罩（托盘可随时一键恢复显示）</span>
+        </label>
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
+          <input type="checkbox" id="hostLanDiscovery" checked style="width:16px;height:16px" />
+          <span>开启局域网 UDP 免配置自动发现信标 (19802/UDP)</span>
         </label>
         <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
           <input type="checkbox" id="hostAllowInput" checked style="width:16px;height:16px" />

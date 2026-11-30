@@ -57,6 +57,8 @@ pub enum MsgType {
     RequestKeyFrame = 0x11,
     MonitorSelect = 0x12,
     MonitorSelectAck = 0x13,
+    PrivacyControl = 0x14,
+    PrivacyControlAck = 0x15,
     CursorState = 0x20,
     MouseEvent = 0x30,
     KeyEvent = 0x31,
@@ -81,6 +83,8 @@ pub enum MsgType {
     FileActionResp = 0x6B,
     ExecReq = 0x70,
     ExecResp = 0x71,
+    AudioFrame = 0x80,
+    AudioControl = 0x81,
 }
 
 impl TryFrom<u8> for MsgType {
@@ -97,6 +101,8 @@ impl TryFrom<u8> for MsgType {
             0x11 => Ok(Self::RequestKeyFrame),
             0x12 => Ok(Self::MonitorSelect),
             0x13 => Ok(Self::MonitorSelectAck),
+            0x14 => Ok(Self::PrivacyControl),
+            0x15 => Ok(Self::PrivacyControlAck),
             0x20 => Ok(Self::CursorState),
             0x30 => Ok(Self::MouseEvent),
             0x31 => Ok(Self::KeyEvent),
@@ -121,6 +127,8 @@ impl TryFrom<u8> for MsgType {
             0x6B => Ok(Self::FileActionResp),
             0x70 => Ok(Self::ExecReq),
             0x71 => Ok(Self::ExecResp),
+            0x80 => Ok(Self::AudioFrame),
+            0x81 => Ok(Self::AudioControl),
             other => Err(ProtocolError::UnknownMsgType(other)),
         }
     }
@@ -720,6 +728,56 @@ pub struct MonitorSelectAckPayload {
     pub width: u16,
     pub height: u16,
     pub monitors: Vec<MonitorInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivacyAckPayload {
+    pub ok: bool,
+    pub enabled: bool,
+    #[serde(default)]
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AudioFramePacket {
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub encoding: u8, // 1 = IMA-ADPCM 4-bit
+    pub sample_count: u16,
+    pub predictor: i16,
+    pub step_index: u8,
+    pub data: Vec<u8>,
+}
+
+impl AudioFramePacket {
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + self.data.len());
+        out.extend_from_slice(&self.sample_rate.to_le_bytes());
+        out.push(self.channels);
+        out.push(self.encoding);
+        out.extend_from_slice(&self.sample_count.to_le_bytes());
+        out.extend_from_slice(&self.predictor.to_le_bytes());
+        out.push(self.step_index);
+        out.push(0u8); // reserved
+        out.extend_from_slice(&self.data);
+        out
+    }
+
+    pub fn deserialize(buf: &[u8]) -> Result<Self, ProtocolError> {
+        if buf.len() < 12 {
+            return Err(ProtocolError::Truncated("AudioFrame header"));
+        }
+        Ok(Self {
+            sample_rate: u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
+            channels: buf[4],
+            encoding: buf[5],
+            sample_count: u16::from_le_bytes([buf[6], buf[7]]),
+            predictor: i16::from_le_bytes([buf[8], buf[9]]),
+            step_index: buf[10],
+            data: buf[12..].to_vec(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

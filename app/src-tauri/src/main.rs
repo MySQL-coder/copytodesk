@@ -2,8 +2,10 @@
 
 use base64::Engine;
 use ctd_core::client::{ConnectInfo, ConnectParams, DownloadResult, ScreenshotResult};
+use ctd_core::discovery::{self, LanDiscoveredPeer};
 use ctd_core::{clipboard, host, power, HostConfig, HostHandle, HostStatus, RemoteClient};
-use ctd_protocol::{key_mod_flags, MonitorSelectAckPayload};
+use ctd_protocol::{key_mod_flags, MonitorSelectAckPayload, PrivacyAckPayload};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,7 +14,7 @@ use tauri::{
     ipc::{Channel, InvokeResponseBody},
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, State, WindowEvent,
+    AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 use tokio::sync::{Mutex, RwLock};
 use tokio::time::{sleep, Duration};
@@ -82,13 +84,52 @@ fn hide_to_tray(app: AppHandle) -> Result<bool, String> {
     Ok(false)
 }
 
+fn toggle_privacy_curtain(app: &AppHandle, enable: bool) -> Result<bool, String> {
+    let app_cl = app.clone();
+    std::thread::spawn(move || {
+        if enable {
+            if let Some(win) = app_cl.get_webview_window("privacy-curtain") {
+                let _ = win.set_content_protected(true);
+                let _ = win.set_ignore_cursor_events(true);
+                let _ = win.set_fullscreen(true);
+                let _ = win.show();
+            } else if let Ok(win) = WebviewWindowBuilder::new(
+                &app_cl,
+                "privacy-curtain",
+                WebviewUrl::App("privacy.html".into()),
+            )
+            .title("CopyToDesk Privacy Screen")
+            .decorations(false)
+            .always_on_top(true)
+            .fullscreen(true)
+            .skip_taskbar(true)
+            .content_protected(true)
+            .focused(false)
+            .build()
+            {
+                let _ = win.set_ignore_cursor_events(true);
+            }
+        } else if let Some(win) = app_cl.get_webview_window("privacy-curtain") {
+            let _ = win.hide();
+            let _ = win.destroy();
+        }
+    });
+    Ok(enable)
+}
+
 #[tauri::command]
-async fn start_host(state: State<'_, AppState>, config: HostConfig) -> Result<HostStatus, String> {
+async fn start_host(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    config: HostConfig,
+) -> Result<HostStatus, String> {
     let mut guard = state.host.lock().await;
     if let Some(prev) = guard.take() {
         prev.stop();
     }
     let handle = HostHandle::start(config).await?;
+    let app_priv = app.clone();
+    handle.set_privacy_handler(Arc::new(move |en| toggle_privacy_curtain(&app_priv, en)));
     let status = handle.status();
     *guard = Some(handle);
     Ok(status)
@@ -120,14 +161,16 @@ async fn host_kick_viewers(state: State<'_, AppState>) -> Result<bool, String> {
     Ok(false)
 }
 
-async fn establish_remote_client<F>(
+async fn establish_remote_client<F, A>(
     app: AppHandle,
     state: &State<'_, AppState>,
     params: ConnectParams,
     on_raw_frame: F,
+    on_raw_audio: A,
 ) -> Result<ConnectInfo, String>
 where
     F: Fn(Vec<u8>) + Send + Sync + 'static,
+    A: Fn(Vec<u8>) + Send + Sync + 'static,
 {
     if let Some(prev) = state.client.write().await.take() {
         prev.disconnect();
@@ -139,6 +182,7 @@ where
     let client = RemoteClient::connect_streaming(
         &params,
         on_raw_frame,
+        on_raw_audio,
         move |cur_ev| {
             let _ = app_cursor.emit("remote-cursor", &cur_ev);
         },
@@ -165,10 +209,19 @@ async fn connect_remote(
     state: State<'_, AppState>,
     params: ConnectParams,
     frame_channel: Channel<InvokeResponseBody>,
+    audio_channel: Channel<InvokeResponseBody>,
 ) -> Result<ConnectInfo, String> {
-    establish_remote_client(app, &state, params, move |raw_frame| {
-        let _ = frame_channel.send(InvokeResponseBody::Raw(raw_frame));
-    })
+    establish_remote_client(
+        app,
+        &state,
+        params,
+        move |raw_frame| {
+            let _ = frame_channel.send(InvokeResponseBody::Raw(raw_frame));
+        },
+        move |raw_audio| {
+            let _ = audio_channel.send(InvokeResponseBody::Raw(raw_audio));
+        },
+    )
     .await
 }
 
@@ -179,12 +232,94 @@ async fn connect_remote_fallback(
     params: ConnectParams,
 ) -> Result<ConnectInfo, String> {
     let app_frames = app.clone();
-    establish_remote_client(app, &state, params, move |raw_frame| {
-        if let Some(tile_ev) = RemoteClient::decode_raw_frame_to_event(&raw_frame) {
-            let _ = app_frames.emit("remote-tile-frame", &tile_ev);
+    establish_remote_client(
+        app,
+        &state,
+        params,
+        move |raw_frame| {
+            if let Some(tile_ev) = RemoteClient::decode_raw_frame_to_event(&raw_frame) {
+                let _ = app_frames.emit("remote-tile-frame", &tile_ev);
+            }
+        },
+        |_| {},
+    )
+    .await
+}
+
+#[tauri::command]
+async fn remote_set_audio(state: State<'_, AppState>, enabled: bool) -> Result<bool, String> {
+    let guard = state.client.read().await;
+    let c = guard.as_ref().ok_or_else(|| "Not connected".to_string())?;
+    c.set_audio_enabled(enabled)?;
+    Ok(enabled)
+}
+
+#[tauri::command]
+async fn remote_set_privacy(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<PrivacyAckPayload, String> {
+    let c = state
+        .client
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "Not connected".to_string())?;
+    c.set_privacy_mode(enabled).await
+}
+
+#[tauri::command]
+async fn scan_lan_devices() -> Result<Vec<LanDiscoveredPeer>, String> {
+    tokio::task::spawn_blocking(|| discovery::scan_lan_peers(discovery::DISCOVERY_UDP_PORT, 320))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn save_recording_chunk(
+    file_name: String,
+    append: bool,
+    chunk_base64: String,
+) -> Result<String, String> {
+    let safe_base = Path::new(file_name.trim())
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty() && s != "." && s != "..")
+        .ok_or_else(|| "Invalid recording file name".to_string())?;
+    let final_name = if safe_base.ends_with(".webm") {
+        safe_base
+    } else {
+        format!("{safe_base}.webm")
+    };
+    let bytes = if chunk_base64.is_empty() {
+        Vec::new()
+    } else {
+        base64::engine::general_purpose::STANDARD
+            .decode(chunk_base64.trim())
+            .map_err(|e| e.to_string())?
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let rec_dir = default_downloads_dir().join("Recordings");
+        std::fs::create_dir_all(&rec_dir).map_err(|e| e.to_string())?;
+        let target = rec_dir.join(&final_name);
+        let mut f = if append {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&target)
+                .map_err(|e| e.to_string())?
+        } else {
+            std::fs::File::create(&target).map_err(|e| e.to_string())?
+        };
+        if !bytes.is_empty() {
+            f.write_all(&bytes).map_err(|e| e.to_string())?;
         }
+        f.flush().map_err(|e| e.to_string())?;
+        Ok(target.to_string_lossy().to_string())
     })
     .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -598,11 +733,18 @@ fn main() {
         .setup(|app| {
             let show_item =
                 MenuItem::with_id(app, "show", "显示 CopyToDesk 主界面", true, None::<&str>)?;
+            let unblank_item = MenuItem::with_id(
+                app,
+                "unblank",
+                "恢复本地屏幕显示（关闭隐私屏）",
+                true,
+                None::<&str>,
+            )?;
             let kick_item =
                 MenuItem::with_id(app, "kick", "一键断开当前远控会话", true, None::<&str>)?;
             let quit_item =
                 MenuItem::with_id(app, "quit", "彻底退出 CopyToDesk", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_item, &kick_item, &quit_item])?;
+            let menu = Menu::with_items(app, &[&show_item, &unblank_item, &kick_item, &quit_item])?;
 
             let mut builder = TrayIconBuilder::with_id("ctd-tray")
                 .tooltip("CopyToDesk — 远程控制工作台")
@@ -620,6 +762,15 @@ fn main() {
                 })
                 .on_menu_event(|app_handle, event| match event.id.as_ref() {
                     "show" => show_main_window(app_handle),
+                    "unblank" => {
+                        let _ = toggle_privacy_curtain(app_handle, false);
+                        let st_host = app_handle.state::<AppState>().host.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(h) = st_host.lock().await.as_ref() {
+                                let _ = h.set_privacy_mode(false);
+                            }
+                        });
+                    }
                     "kick" => {
                         let st_host = app_handle.state::<AppState>().host.clone();
                         tauri::async_runtime::spawn(async move {
@@ -654,13 +805,15 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                let st = window.state::<AppState>();
-                if !st.quitting.load(Ordering::Acquire)
-                    && st.close_to_tray.load(Ordering::Acquire)
-                {
-                    api.prevent_close();
-                    let _ = window.hide();
+            if window.label() == "main" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    let st = window.state::<AppState>();
+                    if !st.quitting.load(Ordering::Acquire)
+                        && st.close_to_tray.load(Ordering::Acquire)
+                    {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
                 }
             }
         })
@@ -674,10 +827,13 @@ fn main() {
             stop_host,
             host_status,
             host_kick_viewers,
+            scan_lan_devices,
             connect_remote,
             connect_remote_fallback,
             disconnect_remote,
             remote_set_stream_quality,
+            remote_set_audio,
+            remote_set_privacy,
             remote_select_monitor,
             remote_send_combo,
             remote_screenshot,
@@ -699,6 +855,7 @@ fn main() {
             remote_download_file,
             remote_file_action,
             remote_cancel_transfer,
+            save_recording_chunk,
             open_downloads_dir,
             open_shared_dir,
             remote_exec_guarded

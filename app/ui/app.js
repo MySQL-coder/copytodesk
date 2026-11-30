@@ -124,6 +124,19 @@ window.addEventListener('DOMContentLoaded', () => {
   let ctrlCmdMapEnabled = false;
   let invertScroll = false;
   let scaleOneToOne = false;
+  let audioEnabled = false;
+  let remoteAudioSupported = false;
+  let privacyActive = false;
+  let remotePrivacySupported = false;
+  let lockOnDisconnect = false;
+  let audioCtx = null;
+  let audioRecordDest = null;
+  let audioNextTime = 0;
+  let mediaRecorder = null;
+  let recTimer = null;
+  let recStartTs = 0;
+  let recWriteChain = Promise.resolve();
+  let recSavedPath = '';
   let savedDevices = [];
   let editingBookKey = null;
   let renamingFilePath = null;
@@ -373,6 +386,9 @@ window.addEventListener('DOMContentLoaded', () => {
         hostCloseToTray: $('hostCloseToTray').checked,
         hostAutoStart: $('hostAutoStart').checked,
         hostAutoClipSync: $('hostAutoClipSync').checked,
+        hostAllowAudio: $('hostAllowAudio').checked,
+        hostAllowPrivacy: $('hostAllowPrivacy').checked,
+        hostLanDiscovery: $('hostLanDiscovery').checked,
         hostAllowInput: $('hostAllowInput').checked,
         hostExec: $('hostExec').checked,
         connMode,
@@ -416,6 +432,9 @@ window.addEventListener('DOMContentLoaded', () => {
         if (typeof d.hostCloseToTray === 'boolean') $('hostCloseToTray').checked = d.hostCloseToTray;
         if (typeof d.hostAutoStart === 'boolean') $('hostAutoStart').checked = d.hostAutoStart;
         if (typeof d.hostAutoClipSync === 'boolean') $('hostAutoClipSync').checked = d.hostAutoClipSync;
+        if (typeof d.hostAllowAudio === 'boolean') $('hostAllowAudio').checked = d.hostAllowAudio;
+        if (typeof d.hostAllowPrivacy === 'boolean') $('hostAllowPrivacy').checked = d.hostAllowPrivacy;
+        if (typeof d.hostLanDiscovery === 'boolean') $('hostLanDiscovery').checked = d.hostLanDiscovery;
         if (typeof d.hostAllowInput === 'boolean') $('hostAllowInput').checked = d.hostAllowInput;
         if (typeof d.hostExec === 'boolean') $('hostExec').checked = d.hostExec;
         if (typeof d.connDirect === 'string') $('connDirect').value = d.connDirect;
@@ -495,7 +514,7 @@ window.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  for (const id of ['hostPreventSleep', 'hostAutoStart', 'hostAutoClipSync', 'hostAllowInput', 'hostExec', 'connSavePwd']) {
+  for (const id of ['hostPreventSleep', 'hostAutoStart', 'hostAutoClipSync', 'hostAllowAudio', 'hostAllowPrivacy', 'hostLanDiscovery', 'hostAllowInput', 'hostExec', 'connSavePwd']) {
     $(id).addEventListener('change', saveSettings);
   }
   $('hostOsAutoStart').addEventListener('change', async () => {
@@ -615,6 +634,63 @@ window.addEventListener('DOMContentLoaded', () => {
   }
   $('btnRefreshDevs').addEventListener('click', refreshDevices);
 
+  $('btnScanLan').addEventListener('click', async () => {
+    if (!isTauri || !invoke) {
+      toast('局域网 UDP 广播扫描仅支持桌面安装包环境', 'err');
+      return;
+    }
+    $('btnScanLan').disabled = true;
+    $('btnScanLan').textContent = '📡 扫描中...';
+    try {
+      const peers = await invoke('scan_lan_devices');
+      const wrap = $('lanDiscWrap');
+      const grid = $('lanDiscGrid');
+      grid.innerHTML = '';
+      if (!peers || peers.length === 0) {
+        wrap.style.display = 'none';
+        toast('未在当前局域网发现开启被控的设备（请确认对方已启动被控且监听 0.0.0.0）');
+        return;
+      }
+      wrap.style.display = 'block';
+      $('lanDiscTitle').textContent = `📡 局域网已发现 ${peers.length} 台在线设备（点击卡片自动填入直连地址）`;
+      for (const p of peers) {
+        const card = document.createElement('div');
+        card.className = 'book-card';
+        const infoDiv = document.createElement('div');
+        infoDiv.style.minWidth = '0';
+        infoDiv.style.flex = '1';
+
+        const t1 = document.createElement('div');
+        t1.style.fontWeight = '600';
+        t1.style.fontSize = '13px';
+        t1.textContent = `${p.deviceName || 'CopyToDesk'} (${formatDeviceCode(p.deviceId)})`;
+
+        const t2 = document.createElement('div');
+        t2.style.fontSize = '11px';
+        t2.style.color = 'var(--muted)';
+        t2.textContent = `⚡ ${p.addr} · ${(p.os || '').toUpperCase()}`;
+
+        infoDiv.appendChild(t1);
+        infoDiv.appendChild(t2);
+        card.appendChild(infoDiv);
+        card.addEventListener('click', () => {
+          applyConnMode('direct');
+          $('connDirect').value = p.addr;
+          saveSettings();
+          $('connToken').focus();
+          toast(`已选中局域网设备 ${p.addr}`, 'ok');
+        });
+        grid.appendChild(card);
+      }
+      toast(`扫描完成：发现 ${peers.length} 台局域网设备`, 'ok');
+    } catch (e) {
+      toast('局域网扫描失败: ' + e, 'err');
+    } finally {
+      $('btnScanLan').disabled = false;
+      $('btnScanLan').textContent = '📡 扫描局域网设备';
+    }
+  });
+
   // Poll host relay status + live connected viewers audit
   async function refreshHostStatusAudit() {
     if (!hostRunning || !isTauri || !invoke) return;
@@ -694,6 +770,9 @@ window.addEventListener('DOMContentLoaded', () => {
           execAllowlist: ['echo', 'hostname', 'whoami'],
           preventSleep: $('hostPreventSleep').checked,
           autoClipboardSync: $('hostAutoClipSync').checked,
+          allowAudio: $('hostAllowAudio').checked,
+          allowPrivacyMode: $('hostAllowPrivacy').checked,
+          lanDiscovery: $('hostLanDiscovery').checked,
         },
       });
       hostRunning = true;
@@ -935,6 +1014,141 @@ window.addEventListener('DOMContentLoaded', () => {
     );
   }
 
+  // ---- IMA-ADPCM 4:1 Real-Time WebAudio Player + Binary Audio Channel ----
+  const IMA_INDEX_TABLE = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
+  const IMA_STEP_TABLE = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
+    73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449,
+    494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272,
+    2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493,
+    10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+  ];
+
+  function ensureAudioContext() {
+    const AudioCtor = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtor) return null;
+    if (!audioCtx) {
+      audioCtx = new AudioCtor();
+      if (typeof audioCtx.createMediaStreamDestination === 'function') {
+        audioRecordDest = audioCtx.createMediaStreamDestination();
+      }
+      audioNextTime = 0;
+    }
+    if (audioCtx.state === 'suspended') {
+      audioCtx.resume().catch(() => {});
+    }
+    return audioCtx;
+  }
+
+  function handleBinaryAudioFrame(rawMsg) {
+    if (!connected || !audioEnabled) return;
+    let u8 = null;
+    if (rawMsg instanceof ArrayBuffer) {
+      u8 = new Uint8Array(rawMsg);
+    } else if (ArrayBuffer.isView(rawMsg)) {
+      u8 = new Uint8Array(rawMsg.buffer, rawMsg.byteOffset, rawMsg.byteLength);
+    } else if (Array.isArray(rawMsg)) {
+      u8 = new Uint8Array(rawMsg);
+    }
+    if (!u8 || u8.byteLength < 13) return;
+
+    const ac = ensureAudioContext();
+    if (!ac) return;
+
+    const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    const sampleRate = view.getUint32(0, true) || 24000;
+    const sampleCount = view.getUint16(6, true);
+    let pred = view.getInt16(8, true);
+    let idx = Math.max(0, Math.min(88, view.getUint8(10)));
+    if (sampleCount === 0) return;
+
+    const floats = new Float32Array(sampleCount);
+    const dataOff = 12;
+    for (let i = 0; i < sampleCount; i++) {
+      const bytePos = dataOff + (i >> 1);
+      if (bytePos >= u8.byteLength) break;
+      const code = (i & 1) === 0 ? (u8[bytePos] & 0x0f) : ((u8[bytePos] >> 4) & 0x0f);
+      const step = IMA_STEP_TABLE[idx];
+      let vpdiff = step >> 3;
+      if (code & 4) vpdiff += step;
+      if (code & 2) vpdiff += step >> 1;
+      if (code & 1) vpdiff += step >> 2;
+      if (code & 8) pred -= vpdiff;
+      else pred += vpdiff;
+      if (pred > 32767) pred = 32767;
+      else if (pred < -32768) pred = -32768;
+      idx += IMA_INDEX_TABLE[code];
+      if (idx < 0) idx = 0;
+      else if (idx > 88) idx = 88;
+      floats[i] = pred / 32768.0;
+    }
+
+    try {
+      const buf = ac.createBuffer(1, sampleCount, sampleRate);
+      buf.getChannelData(0).set(floats);
+      const src = ac.createBufferSource();
+      src.buffer = buf;
+      src.connect(ac.destination);
+      if (audioRecordDest) {
+        src.connect(audioRecordDest);
+      }
+      const now = ac.currentTime;
+      if (audioNextTime < now + 0.005 || audioNextTime > now + 0.35) {
+        audioNextTime = now + 0.045;
+      }
+      src.start(audioNextTime);
+      audioNextTime += buf.duration;
+    } catch {
+      // ignore WebAudio scheduling errors
+    }
+  }
+
+  function createAudioStreamChannel() {
+    const ChannelCtor = getTauriChannelCtor();
+    if (!ChannelCtor) return null;
+    const ch = new ChannelCtor();
+    ch.onmessage = (msg) => {
+      handleBinaryAudioFrame(msg);
+    };
+    return ch;
+  }
+
+  function updateViewerP6Buttons() {
+    $('btnAudioToggle').classList.toggle('active', audioEnabled);
+    $('btnAudioToggle').textContent = audioEnabled ? '🔊 声音: 开' : '🔇 声音: 关';
+    $('btnPrivacyToggle').classList.toggle('active', privacyActive);
+    $('btnPrivacyToggle').textContent = privacyActive ? '🕶 隐私屏: 开' : '🕶 隐私屏: 关';
+    $('btnAutoLock').classList.toggle('active', lockOnDisconnect);
+    $('btnAutoLock').textContent = lockOnDisconnect ? '🔒 断开锁屏: 开' : '🔒 断开锁屏: 关';
+  }
+
+  async function stopSessionRecording() {
+    if (recTimer) {
+      clearInterval(recTimer);
+      recTimer = null;
+    }
+    const mr = mediaRecorder;
+    mediaRecorder = null;
+    $('btnRecordSession').classList.remove('recording');
+    $('btnRecordSession').textContent = '⏺ 录制';
+    if (!mr) return;
+    if (mr.state !== 'inactive') {
+      await new Promise((resolve) => {
+        mr.addEventListener('stop', resolve, { once: true });
+        try {
+          mr.stop();
+        } catch {
+          resolve();
+        }
+      });
+    }
+    await recWriteChain.catch(() => {});
+    if (recSavedPath) {
+      toast(`录像已保存至 ${recSavedPath}`, 'ok');
+      log(`会话录像保存完成: ${recSavedPath}`);
+    }
+  }
+
   function createFrameStreamChannel() {
     const ChannelCtor = getTauriChannelCtor();
     if (!ChannelCtor) return null;
@@ -1006,6 +1220,8 @@ window.addEventListener('DOMContentLoaded', () => {
     streamW = ack.width;
     streamH = ack.height;
     remoteOs = (ack.codecProbe && ack.codecProbe.os) ? String(ack.codecProbe.os) : '';
+    remoteAudioSupported = Boolean(ack.codecProbe && ack.codecProbe.audioSupported);
+    remotePrivacySupported = Boolean(ack.codecProbe && ack.codecProbe.privacySupported);
 
     populateMonitorSelect(ack.monitors || [], ack.activeMonitor || 0);
 
@@ -1045,11 +1261,18 @@ window.addEventListener('DOMContentLoaded', () => {
         const { maxWidth, quality } = currentQuality();
         const params = { ...lastConnectParams, initialMaxWidth: maxWidth, initialQuality: quality };
         const frameChannel = createFrameStreamChannel();
-        const info = frameChannel
-          ? await invoke('connect_remote', { params, frameChannel })
+        const audioChannel = createAudioStreamChannel();
+        const info = (frameChannel && audioChannel)
+          ? await invoke('connect_remote', { params, frameChannel, audioChannel })
           : await invoke('connect_remote_fallback', { params });
         if (!reconnecting || reconnToken !== myReconn) return;
         applyConnectedInfo(info);
+        if (audioEnabled && remoteAudioSupported) {
+          invoke('remote_set_audio', { enabled: true }).catch(() => {});
+        }
+        if (privacyActive && remotePrivacySupported) {
+          invoke('remote_set_privacy', { enabled: true }).catch(() => {});
+        }
         reconnecting = false;
         $('reconnBanner').style.display = 'none';
         log(`自动重连成功 [${info.route} -> ${info.endpoint}]`);
@@ -1107,10 +1330,14 @@ window.addEventListener('DOMContentLoaded', () => {
           initialQuality: quality,
         };
         const frameChannel = createFrameStreamChannel();
-        const info = frameChannel
-          ? await invoke('connect_remote', { params, frameChannel })
+        const audioChannel = createAudioStreamChannel();
+        const info = (frameChannel && audioChannel)
+          ? await invoke('connect_remote', { params, frameChannel, audioChannel })
           : await invoke('connect_remote_fallback', { params });
         lastConnectParams = params;
+        audioEnabled = false;
+        privacyActive = false;
+        updateViewerP6Buttons();
         applyConnectedInfo(info);
         recordSavedDevice(connMode, targetStr, $('connToken').value, remoteOs);
         const ack = info.ack;
@@ -1144,12 +1371,24 @@ window.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  $('btnDisconnect').addEventListener('click', () => {
+  $('btnDisconnect').addEventListener('click', async () => {
+    const wasConnected = connected;
     reconnecting = false;
     reconnToken++;
     lastConnectParams = null;
     $('reconnBanner').style.display = 'none';
     releaseAllRemoteModifiers();
+    if (mediaRecorder) {
+      await stopSessionRecording();
+    }
+    if (wasConnected && lockOnDisconnect && isTauri && invoke) {
+      const lockCombo = remoteOs === 'macos' ? 'lock_mac' : 'lock_win';
+      await invoke('remote_send_combo', { combo: lockCombo }).catch(() => {});
+      await new Promise((r) => setTimeout(r, 60));
+    }
+    audioEnabled = false;
+    privacyActive = false;
+    updateViewerP6Buttons();
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => {});
     }
@@ -1168,6 +1407,135 @@ window.addEventListener('DOMContentLoaded', () => {
     if (isTauri && invoke) {
       invoke('disconnect_remote').catch(() => {});
     }
+  });
+
+  $('btnAudioToggle').addEventListener('click', async () => {
+    if (!connected || !isTauri || !invoke) return;
+    if (!audioEnabled && !remoteAudioSupported) {
+      toast('远端系统当前未提供回环声卡或已在设置中关闭远程声音权限', 'err');
+      return;
+    }
+    const next = !audioEnabled;
+    try {
+      if (next) ensureAudioContext();
+      await invoke('remote_set_audio', { enabled: next });
+      audioEnabled = next;
+      audioNextTime = 0;
+      updateViewerP6Buttons();
+      toast(audioEnabled ? '🔊 已开启远端系统声音实时同步' : '🔇 已静音远端系统声音', 'ok');
+    } catch (e) {
+      toast('切换远程声音失败: ' + e, 'err');
+    }
+    cvs.focus();
+  });
+
+  $('btnPrivacyToggle').addEventListener('click', async () => {
+    if (!connected || !isTauri || !invoke) return;
+    const next = !privacyActive;
+    try {
+      const ack = await invoke('remote_set_privacy', { enabled: next });
+      if (ack && ack.ok) {
+        privacyActive = Boolean(ack.enabled);
+        updateViewerP6Buttons();
+        toast(privacyActive ? '🕶 已开启远端物理显示器隐私屏保护' : '已恢复远端本地显示器正常显示', 'ok');
+      } else {
+        toast((ack && ack.message) ? ack.message : '远端不支持隐私屏模式', 'err');
+      }
+    } catch (e) {
+      toast('切换隐私屏失败: ' + e, 'err');
+    }
+    cvs.focus();
+  });
+
+  $('btnAutoLock').addEventListener('click', () => {
+    lockOnDisconnect = !lockOnDisconnect;
+    updateViewerP6Buttons();
+    toast(lockOnDisconnect ? '已开启「断开远控时自动锁定远端屏幕」' : '已关闭断开自动锁屏');
+    cvs.focus();
+  });
+
+  $('btnRecordSession').addEventListener('click', async () => {
+    if (!connected) return;
+    if (mediaRecorder) {
+      await stopSessionRecording();
+      cvs.focus();
+      return;
+    }
+    if (typeof cvs.captureStream !== 'function' || typeof window.MediaRecorder === 'undefined') {
+      toast('当前 WebView 环境不支持 Canvas MediaRecorder 录像', 'err');
+      return;
+    }
+    try {
+      ensureAudioContext();
+      const tracks = [...cvs.captureStream(25).getVideoTracks()];
+      if (audioRecordDest && audioRecordDest.stream) {
+        tracks.push(...audioRecordDest.stream.getAudioTracks());
+      }
+      const combined = new MediaStream(tracks);
+      const mimeCandidates = [
+        'video/webm;codecs=vp9,opus',
+        'video/webm;codecs=vp8,opus',
+        'video/webm',
+      ];
+      const chosenMime = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || '';
+      const now = new Date();
+      const pad2 = (n) => String(n).padStart(2, '0');
+      const fileName = `CopyToDesk_${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(now.getDate())}_${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}.webm`;
+
+      let chunkIdx = 0;
+      const webFallbackBlobs = [];
+      recSavedPath = '';
+      recWriteChain = Promise.resolve();
+
+      const mr = chosenMime ? new MediaRecorder(combined, { mimeType: chosenMime }) : new MediaRecorder(combined);
+      mr.ondataavailable = (ev) => {
+        if (!ev.data || ev.data.size === 0) return;
+        const blob = ev.data;
+        if (isTauri && invoke) {
+          const isAppend = chunkIdx > 0;
+          chunkIdx++;
+          recWriteChain = recWriteChain.then(async () => {
+            const ab = await blob.arrayBuffer();
+            const b64 = uint8ToBase64(new Uint8Array(ab));
+            recSavedPath = await invoke('save_recording_chunk', {
+              fileName,
+              append: isAppend,
+              chunkBase64: b64,
+            });
+          });
+        } else {
+          webFallbackBlobs.push(blob);
+        }
+      };
+      mr.onstop = () => {
+        if (!isTauri && webFallbackBlobs.length > 0) {
+          const full = new Blob(webFallbackBlobs, { type: chosenMime || 'video/webm' });
+          const url = URL.createObjectURL(full);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = fileName;
+          a.click();
+          URL.revokeObjectURL(url);
+          toast(`浏览器已下载录像 ${fileName}`, 'ok');
+        }
+      };
+
+      mr.start(1000);
+      mediaRecorder = mr;
+      recStartTs = Date.now();
+      $('btnRecordSession').classList.add('recording');
+      $('btnRecordSession').textContent = '🔴 00:00 停止';
+      recTimer = setInterval(() => {
+        const sec = Math.floor((Date.now() - recStartTs) / 1000);
+        const mm = String(Math.floor(sec / 60)).padStart(2, '0');
+        const ss = String(sec % 60).padStart(2, '0');
+        $('btnRecordSession').textContent = `🔴 ${mm}:${ss} 停止`;
+      }, 1000);
+      toast('⏺ 已开始录制远控会话（再次点击即停止并保存 WebM 视频）', 'ok');
+    } catch (e) {
+      toast('启动会话录像失败: ' + e, 'err');
+    }
+    cvs.focus();
   });
 
   // ---- Scale Mode & Fullscreen & System Combo Shortcuts ----
