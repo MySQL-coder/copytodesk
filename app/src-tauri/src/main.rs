@@ -16,8 +16,9 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, RwLock};
-use tokio::time::{sleep, Duration};
+use tokio::time::{sleep, timeout, Duration, Instant};
 
 struct AppState {
     host: Arc<Mutex<Option<HostHandle>>>,
@@ -130,9 +131,23 @@ async fn start_host(
     let handle = HostHandle::start(config).await?;
     let app_priv = app.clone();
     handle.set_privacy_handler(Arc::new(move |en| toggle_privacy_curtain(&app_priv, en)));
+    let app_chat = app.clone();
+    handle.set_chat_handler(Arc::new(move |msg| {
+        let _ = app_chat.emit("host-chat-msg", &msg);
+    }));
     let status = handle.status();
     *guard = Some(handle);
     Ok(status)
+}
+
+#[tauri::command]
+async fn host_send_chat(state: State<'_, AppState>, text: String) -> Result<bool, String> {
+    let guard = state.host.lock().await;
+    if let Some(h) = guard.as_ref() {
+        h.send_chat("被控主机", &text);
+        return Ok(true);
+    }
+    Err("本机被控服务尚未启动".into())
 }
 
 #[tauri::command]
@@ -178,6 +193,7 @@ where
     let app_cursor = app.clone();
     let app_rtt = app.clone();
     let app_clip = app.clone();
+    let app_chat = app.clone();
     let app_disc = app;
     let client = RemoteClient::connect_streaming(
         &params,
@@ -191,6 +207,9 @@ where
         },
         move |clip_txt| {
             let _ = app_clip.emit("remote-clipboard-push", clip_txt);
+        },
+        move |chat_msg| {
+            let _ = app_chat.emit("remote-chat-msg", &chat_msg);
         },
         move |reason| {
             let _ = app_disc.emit("remote-disconnected", reason);
@@ -266,6 +285,57 @@ async fn remote_set_privacy(
         .clone()
         .ok_or_else(|| "Not connected".to_string())?;
     c.set_privacy_mode(enabled).await
+}
+
+#[tauri::command]
+async fn remote_send_chat(state: State<'_, AppState>, text: String) -> Result<bool, String> {
+    let guard = state.client.read().await;
+    let c = guard.as_ref().ok_or_else(|| "Not connected".to_string())?;
+    let sender = format!("远控端 ({})", std::env::consts::OS);
+    c.send_chat(&sender, &text)?;
+    Ok(true)
+}
+
+#[tauri::command]
+async fn remote_save_screenshot(
+    state: State<'_, AppState>,
+    file_name: String,
+    copy_to_clipboard: bool,
+) -> Result<String, String> {
+    let c = state
+        .client
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "Not connected".to_string())?;
+    let shot = c.screenshot(0, 95, true).await?;
+    let png_bytes = base64::engine::general_purpose::STANDARD
+        .decode(shot.data_base64.trim())
+        .map_err(|e| e.to_string())?;
+
+    let safe_base = Path::new(file_name.trim())
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty() && s != "." && s != "..")
+        .unwrap_or_else(|| "CopyToDesk_Shot.png".to_string());
+    let final_name = if safe_base.ends_with(".png") {
+        safe_base
+    } else {
+        format!("{safe_base}.png")
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let dir = default_downloads_dir().join("Screenshots");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let dest = dir.join(&final_name);
+        std::fs::write(&dest, &png_bytes).map_err(|e| e.to_string())?;
+        if copy_to_clipboard {
+            let _ = clipboard::set_image_png(&png_bytes);
+        }
+        Ok(dest.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -643,6 +713,41 @@ async fn remote_download_file(
 }
 
 #[tauri::command]
+async fn remote_download_dir_zip(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    remote_path: String,
+) -> Result<DownloadResult, String> {
+    let c = state
+        .client
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "Not connected".to_string())?;
+
+    let safe_folder = Path::new(remote_path.trim().trim_matches(['/', '\\']))
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty() && s != "." && s != "..")
+        .ok_or_else(|| "Invalid remote folder name".to_string())?;
+    let zip_name = format!("{safe_folder}.zip");
+    let dest = default_downloads_dir().join(&zip_name);
+    let name_for_ev = zip_name.clone();
+    c.download_dir_as_zip_to_path(&remote_path, &dest, move |transferred, total| {
+        let _ = app.emit(
+            "file-transfer-progress",
+            serde_json::json!({
+                "direction": "download",
+                "name": name_for_ev,
+                "transferred": transferred,
+                "total": total,
+            }),
+        );
+    })
+    .await
+}
+
+#[tauri::command]
 async fn remote_file_action(
     state: State<'_, AppState>,
     action: String,
@@ -712,6 +817,105 @@ async fn remote_exec_guarded(
         .clone()
         .ok_or_else(|| "Not connected".to_string())?;
     c.exec_guarded(&command, 5000).await
+}
+
+#[tauri::command]
+async fn run_diagnostics(
+    state: State<'_, AppState>,
+    relay_addr: String,
+) -> Result<serde_json::Value, String> {
+    let trimmed_relay = relay_addr.trim().to_string();
+    let (relay_ok, relay_rtt_ms, relay_detail) = if trimmed_relay.is_empty() {
+        (false, 0.0, "未配置中继服务器地址".to_string())
+    } else {
+        let t0 = Instant::now();
+        match timeout(
+            Duration::from_secs(4),
+            tokio::net::TcpStream::connect(&trimmed_relay),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                let tcp_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let mut reader = BufReader::new(stream);
+                let _ = reader.get_mut().write_all(b"PING\n").await;
+                let mut line = String::new();
+                let ping_res =
+                    timeout(Duration::from_millis(2500), reader.read_line(&mut line)).await;
+                let full_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                if matches!(ping_res, Ok(Ok(n)) if n > 0) {
+                    (
+                        true,
+                        full_ms,
+                        format!("TCP 连通 ({:.1}ms, 响应: {})", full_ms, line.trim()),
+                    )
+                } else {
+                    (true, tcp_ms, format!("TCP 端口可达 ({:.1}ms)", tcp_ms))
+                }
+            }
+            Ok(Err(e)) => (false, 0.0, format!("连接失败: {e}")),
+            Err(_) => (false, 0.0, "连接超时 (>4s)".to_string()),
+        }
+    };
+
+    let host_st = {
+        let guard = state.host.lock().await;
+        guard.as_ref().map(|h| h.status())
+    };
+
+    let (cap_backend, screen_w, screen_h, mon_count, audio_ok) = if let Some(ref st) = host_st {
+        (
+            st.capture_backend.clone(),
+            st.width,
+            st.height,
+            st.monitors.len(),
+            st.audio_supported,
+        )
+    } else {
+        tokio::task::spawn_blocking(|| {
+            let cap = ctd_core::capture::create_capturer(false);
+            let (w, h) = cap.dimensions();
+            let mc = cap.monitors().len();
+            let aud = ctd_core::audio::is_audio_loopback_supported(false);
+            (cap.backend_name().to_string(), w, h, mc, aud)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    };
+
+    Ok(serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "relayOk": relay_ok,
+        "relayRttMs": relay_rtt_ms,
+        "relayDetail": relay_detail,
+        "hostRunning": host_st.is_some(),
+        "captureBackend": cap_backend,
+        "width": screen_w,
+        "height": screen_h,
+        "monitors": mon_count,
+        "audioSupported": audio_ok,
+        "osAutoStart": power::is_os_autostart_enabled(),
+        "sharedDir": host::default_shared_files_dir().to_string_lossy(),
+    }))
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<bool, String> {
+    let clean = url.trim();
+    if !clean.starts_with("https://github.com/MySQL-coder/copytodesk") {
+        return Err("Blocked external URL outside official repository".into());
+    }
+    #[cfg(target_os = "windows")]
+    let res = Command::new("cmd").args(["/C", "start", "", clean]).spawn();
+    #[cfg(target_os = "macos")]
+    let res = Command::new("open").arg(clean).spawn();
+    #[cfg(target_os = "linux")]
+    let res = Command::new("xdg-open").arg(clean).spawn();
+    res.map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 fn show_main_window(app: &AppHandle) {
@@ -827,6 +1031,7 @@ fn main() {
             stop_host,
             host_status,
             host_kick_viewers,
+            host_send_chat,
             scan_lan_devices,
             connect_remote,
             connect_remote_fallback,
@@ -834,6 +1039,8 @@ fn main() {
             remote_set_stream_quality,
             remote_set_audio,
             remote_set_privacy,
+            remote_send_chat,
+            remote_save_screenshot,
             remote_select_monitor,
             remote_send_combo,
             remote_screenshot,
@@ -853,11 +1060,14 @@ fn main() {
             remote_upload_base64,
             remote_upload_chunk,
             remote_download_file,
+            remote_download_dir_zip,
             remote_file_action,
             remote_cancel_transfer,
             save_recording_chunk,
             open_downloads_dir,
             open_shared_dir,
+            open_external_url,
+            run_diagnostics,
             remote_exec_guarded
         ])
         .run(tauri::generate_context!())

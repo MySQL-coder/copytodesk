@@ -129,6 +129,10 @@ window.addEventListener('DOMContentLoaded', () => {
   let privacyActive = false;
   let remotePrivacySupported = false;
   let lockOnDisconnect = false;
+  let sessionViewOnly = false;
+  let unreadViewerChats = 0;
+  let currentAppVersion = '1.0.0';
+  let latestReleaseUrl = 'https://github.com/MySQL-coder/copytodesk/releases';
   let audioCtx = null;
   let audioRecordDest = null;
   let audioNextTime = 0;
@@ -379,9 +383,11 @@ window.addEventListener('DOMContentLoaded', () => {
         hostDevId: $('hostDevId').value,
         hostToken: $('hostToken').value,
         hostPermPwd: $('hostPermPwd').value,
+        hostViewOnlyPwd: $('hostViewOnlyPwd').value,
         hostBind: $('hostBind').value,
         hostRelay: $('hostRelay').value,
         hostFileRoot: $('hostFileRoot').value,
+        hostRequireE2ee: $('hostRequireE2ee').checked,
         hostPreventSleep: $('hostPreventSleep').checked,
         hostCloseToTray: $('hostCloseToTray').checked,
         hostAutoStart: $('hostAutoStart').checked,
@@ -396,6 +402,7 @@ window.addEventListener('DOMContentLoaded', () => {
         connDevId: $('connDevId').value,
         connToken: $('connToken').value,
         connSavePwd: $('connSavePwd').checked,
+        connViewOnly: $('connViewOnly').checked,
         viewerQuality: $('viewerQuality').value,
         invertScroll,
         savedDevices,
@@ -423,11 +430,13 @@ window.addEventListener('DOMContentLoaded', () => {
         if (typeof d.hostDevId === 'string' && d.hostDevId.trim()) $('hostDevId').value = d.hostDevId;
         if (typeof d.hostToken === 'string') $('hostToken').value = d.hostToken;
         if (typeof d.hostPermPwd === 'string') $('hostPermPwd').value = d.hostPermPwd;
+        if (typeof d.hostViewOnlyPwd === 'string') $('hostViewOnlyPwd').value = d.hostViewOnlyPwd;
         if (typeof d.hostBind === 'string' && d.hostBind.trim()) {
           $('hostBind').value = (fromV1 && d.hostBind.trim() === '127.0.0.1:19800') ? '0.0.0.0:19800' : d.hostBind;
         }
         if (typeof d.hostRelay === 'string') $('hostRelay').value = d.hostRelay;
         if (typeof d.hostFileRoot === 'string') $('hostFileRoot').value = d.hostFileRoot;
+        if (typeof d.hostRequireE2ee === 'boolean') $('hostRequireE2ee').checked = d.hostRequireE2ee;
         if (typeof d.hostPreventSleep === 'boolean') $('hostPreventSleep').checked = d.hostPreventSleep;
         if (typeof d.hostCloseToTray === 'boolean') $('hostCloseToTray').checked = d.hostCloseToTray;
         if (typeof d.hostAutoStart === 'boolean') $('hostAutoStart').checked = d.hostAutoStart;
@@ -441,6 +450,7 @@ window.addEventListener('DOMContentLoaded', () => {
         if (typeof d.connDevId === 'string') $('connDevId').value = d.connDevId;
         if (typeof d.connToken === 'string') $('connToken').value = d.connToken;
         if (typeof d.connSavePwd === 'boolean') $('connSavePwd').checked = d.connSavePwd;
+        if (typeof d.connViewOnly === 'boolean') $('connViewOnly').checked = d.connViewOnly;
         if (typeof d.viewerQuality === 'string') $('viewerQuality').value = d.viewerQuality;
         if (typeof d.invertScroll === 'boolean') invertScroll = d.invertScroll;
         if (Array.isArray(d.savedDevices)) savedDevices = d.savedDevices;
@@ -495,7 +505,7 @@ window.addEventListener('DOMContentLoaded', () => {
     return { maxWidth: Number(parts[0]) || 0, quality: Number(parts[1]) || 68 };
   }
 
-  for (const id of ['hostDevId', 'hostToken', 'hostPermPwd', 'hostBind', 'hostRelay', 'hostFileRoot', 'connDirect', 'connDevId', 'connToken']) {
+  for (const id of ['hostDevId', 'hostToken', 'hostPermPwd', 'hostViewOnlyPwd', 'hostBind', 'hostRelay', 'hostFileRoot', 'connDirect', 'connDevId', 'connToken']) {
     $(id).addEventListener('input', () => {
       if (id === 'hostDevId') $('displayCode').textContent = formatDeviceCode($('hostDevId').value);
       if (id === 'hostBind') $('hostAddrHint').textContent = `局域网直连监听：${$('hostBind').value.trim() || '0.0.0.0:19800'}`;
@@ -514,7 +524,7 @@ window.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  for (const id of ['hostPreventSleep', 'hostAutoStart', 'hostAutoClipSync', 'hostAllowAudio', 'hostAllowPrivacy', 'hostLanDiscovery', 'hostAllowInput', 'hostExec', 'connSavePwd']) {
+  for (const id of ['hostRequireE2ee', 'hostPreventSleep', 'hostAutoStart', 'hostAutoClipSync', 'hostAllowAudio', 'hostAllowPrivacy', 'hostLanDiscovery', 'hostAllowInput', 'hostExec', 'connSavePwd', 'connViewOnly']) {
     $(id).addEventListener('change', saveSettings);
   }
   $('hostOsAutoStart').addEventListener('change', async () => {
@@ -560,6 +570,84 @@ window.addEventListener('DOMContentLoaded', () => {
     if (isTauri && invoke) await invoke('local_clipboard_set', { text: cmd }).catch(() => {});
     else if (navigator.clipboard) navigator.clipboard.writeText(cmd).catch(() => {});
     toast('已复制 macOS 放行命令，粘贴至终端执行即可', 'ok');
+  });
+
+  $('btnOpenReleasePage').addEventListener('click', async () => {
+    if (isTauri && invoke) {
+      await invoke('open_external_url', { url: latestReleaseUrl }).catch(() => {});
+    } else {
+      window.open(latestReleaseUrl, '_blank');
+    }
+  });
+
+  $('btnRunDiag').addEventListener('click', async () => {
+    if (!isTauri || !invoke) {
+      toast('仅桌面安装包支持本机硬件与网络诊断', 'err');
+      return;
+    }
+    $('btnRunDiag').disabled = true;
+    $('btnRunDiag').textContent = '🩺 诊断中...';
+    try {
+      const d = await invoke('run_diagnostics', { relayAddr: $('hostRelay').value.trim() });
+      const box = $('diagResultBox');
+      box.style.display = 'block';
+      $('btnOpenReleasePage').style.display = 'none';
+      const relayIcon = d.relayOk ? '✅' : '❌';
+      const capIcon = d.width > 0 && d.height > 0 ? '✅' : '⚠️';
+      const audIcon = d.audioSupported ? '✅ 支持' : 'ℹ️ 未启用/无回环设备';
+      $('diagResultText').textContent =
+        `[v${d.version} · ${d.os}/${d.arch}] ` +
+        `公网中继: ${relayIcon} ${d.relayDetail} ｜ ` +
+        `抓屏引擎: ${capIcon} ${d.captureBackend} (${d.width}×${d.height}, ${d.monitors}屏) ｜ ` +
+        `系统声音回环: ${audIcon} ｜ ` +
+        `开机自启: ${d.osAutoStart ? '已开启' : '未开启'}`;
+      toast('系统与网络诊断已完成', d.relayOk ? 'ok' : '');
+    } catch (e) {
+      toast('诊断失败: ' + e, 'err');
+    } finally {
+      $('btnRunDiag').disabled = false;
+      $('btnRunDiag').textContent = '🩺 网络与权限诊断';
+    }
+  });
+
+  function compareSemver(a, b) {
+    const pa = String(a || '').replace(/^v/i, '').split('.').map(Number);
+    const pb = String(b || '').replace(/^v/i, '').split('.').map(Number);
+    for (let i = 0; i < 3; i++) {
+      const va = pa[i] || 0;
+      const vb = pb[i] || 0;
+      if (va > vb) return 1;
+      if (va < vb) return -1;
+    }
+    return 0;
+  }
+
+  $('btnCheckUpdate').addEventListener('click', async () => {
+    $('btnCheckUpdate').disabled = true;
+    $('btnCheckUpdate').textContent = '🔄 检查中...';
+    try {
+      const r = await fetch('https://api.github.com/repos/MySQL-coder/copytodesk/releases/latest');
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const rel = await r.json();
+      const latestTag = String(rel.tag_name || '').replace(/^v/i, '');
+      latestReleaseUrl = rel.html_url || 'https://github.com/MySQL-coder/copytodesk/releases';
+      const box = $('diagResultBox');
+      box.style.display = 'block';
+      if (compareSemver(latestTag, currentAppVersion) > 0) {
+        $('diagResultText').textContent = `🎉 发现新版本 v${latestTag}（当前版本 v${currentAppVersion}）！点击下方按钮即可直接下载对应系统最新安装包。`;
+        $('btnOpenReleasePage').style.display = 'inline-flex';
+        toast(`发现新版本 v${latestTag}`, 'ok');
+      } else {
+        $('diagResultText').textContent = `✅ 当前已是最新版本 (v${currentAppVersion})，GitHub 最新发布版本为 v${latestTag || currentAppVersion}。`;
+        $('btnOpenReleasePage').style.display = 'inline-flex';
+        toast(`当前已是最新版本 v${currentAppVersion}`, 'ok');
+      }
+    } catch (e) {
+      toast('检查更新失败（请确认外网可访问 GitHub API）: ' + e.message, 'err');
+    } finally {
+      $('btnCheckUpdate').disabled = false;
+      $('btnCheckUpdate').textContent = '🔄 检查版本更新';
+    }
   });
 
   $('btnClearBook').addEventListener('click', () => {
@@ -719,6 +807,7 @@ window.addEventListener('DOMContentLoaded', () => {
       if (sessions.length > 0) {
         $('activeSessionsBar').style.display = 'flex';
         $('activeSessionsText').textContent = `👁 当前正在被远控 (${sessions.length} 台)：${sessions.join(', ')}`;
+        $('hostChatWrap').style.display = 'block';
       } else {
         $('activeSessionsBar').style.display = 'none';
       }
@@ -757,6 +846,7 @@ window.addEventListener('DOMContentLoaded', () => {
           bindAddr,
           token: $('hostToken').value,
           unattendedToken: $('hostPermPwd').value.trim(),
+          viewOnlyToken: $('hostViewOnlyPwd').value.trim(),
           deviceId: $('hostDevId').value.replace(/\s+/g, '') || '888100200',
           deviceSecret,
           deviceName: `CopyToDesk-${localOs}`,
@@ -773,6 +863,7 @@ window.addEventListener('DOMContentLoaded', () => {
           allowAudio: $('hostAllowAudio').checked,
           allowPrivacyMode: $('hostAllowPrivacy').checked,
           lanDiscovery: $('hostLanDiscovery').checked,
+          requireE2ee: $('hostRequireE2ee').checked,
         },
       });
       hostRunning = true;
@@ -1222,6 +1313,7 @@ window.addEventListener('DOMContentLoaded', () => {
     remoteOs = (ack.codecProbe && ack.codecProbe.os) ? String(ack.codecProbe.os) : '';
     remoteAudioSupported = Boolean(ack.codecProbe && ack.codecProbe.audioSupported);
     remotePrivacySupported = Boolean(ack.codecProbe && ack.codecProbe.privacySupported);
+    sessionViewOnly = Boolean(ack.viewOnly);
 
     populateMonitorSelect(ack.monitors || [], ack.activeMonitor || 0);
 
@@ -1229,6 +1321,7 @@ window.addEventListener('DOMContentLoaded', () => {
     updateKeyMapBtn();
 
     $('e2eeBadge').style.display = info.encrypted ? 'inline-block' : 'none';
+    $('viewOnlyBadge').style.display = sessionViewOnly ? 'inline-block' : 'none';
     const rb = $('routeBadge');
     rb.style.display = 'inline-block';
     if (info.route === 'lan-p2p') {
@@ -1328,6 +1421,7 @@ window.addEventListener('DOMContentLoaded', () => {
           clientName: `CopyToDesk-${localOs}`,
           initialMaxWidth: maxWidth,
           initialQuality: quality,
+          requestViewOnly: $('connViewOnly').checked,
         };
         const frameChannel = createFrameStreamChannel();
         const audioChannel = createAudioStreamChannel();
@@ -1396,6 +1490,11 @@ window.addEventListener('DOMContentLoaded', () => {
     connected = false;
     $('connNavDot').className = 'nav-dot';
     $('e2eeBadge').style.display = 'none';
+    $('viewOnlyBadge').style.display = 'none';
+    $('viewerChatDrawer').style.display = 'none';
+    unreadViewerChats = 0;
+    $('btnChatToggle').textContent = '💬 聊天';
+    sessionViewOnly = false;
     $('routeBadge').style.display = 'none';
     $('viewerMonitor').style.display = 'none';
     $('remoteCursorDot').style.display = 'none';
@@ -1452,6 +1551,92 @@ window.addEventListener('DOMContentLoaded', () => {
     updateViewerP6Buttons();
     toast(lockOnDisconnect ? '已开启「断开远控时自动锁定远端屏幕」' : '已关闭断开自动锁屏');
     cvs.focus();
+  });
+
+  $('btnTakeShot').addEventListener('click', async () => {
+    if (!connected || !isTauri || !invoke) {
+      toast('请先在桌面端连接远端设备后再截屏', 'err');
+      return;
+    }
+    $('btnTakeShot').disabled = true;
+    try {
+      const now = new Date();
+      const pad2 = (n) => String(n).padStart(2, '0');
+      const fileName = `Shot_${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(now.getDate())}_${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}.png`;
+      const savedPath = await invoke('remote_save_screenshot', { fileName, copyToClipboard: true });
+      toast(`📷 原画截图已保存并复制至剪贴板：${savedPath}`, 'ok');
+      log(`原画无损截屏已保存: ${savedPath}`);
+    } catch (e) {
+      toast('截屏保存失败: ' + e, 'err');
+    } finally {
+      $('btnTakeShot').disabled = false;
+      cvs.focus();
+    }
+  });
+
+  function appendChatBubble(containerId, sender, text, isMe) {
+    const box = $(containerId);
+    if (!box) return;
+    const row = document.createElement('div');
+    row.className = 'chat-msg' + (isMe ? ' me' : '');
+    const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    row.textContent = `[${timeStr}] ${sender}: ${text}`;
+    box.appendChild(row);
+    box.scrollTop = box.scrollHeight;
+  }
+
+  $('btnChatToggle').addEventListener('click', () => {
+    const drawer = $('viewerChatDrawer');
+    const open = drawer.style.display !== 'flex';
+    drawer.style.display = open ? 'flex' : 'none';
+    if (open) {
+      unreadViewerChats = 0;
+      $('btnChatToggle').classList.remove('active');
+      $('btnChatToggle').textContent = '💬 聊天';
+      $('viewerChatInput').focus();
+    } else {
+      cvs.focus();
+    }
+  });
+
+  $('viewerChatClose').addEventListener('click', () => {
+    $('viewerChatDrawer').style.display = 'none';
+    cvs.focus();
+  });
+
+  $('btnViewerSendChat').addEventListener('click', async () => {
+    if (!connected || !isTauri || !invoke) return;
+    const text = $('viewerChatInput').value.trim();
+    if (!text) return;
+    try {
+      await invoke('remote_send_chat', { text });
+      $('viewerChatInput').value = '';
+      appendChatBubble('viewerChatHistory', '我', text, true);
+    } catch (e) {
+      toast('发送消息失败: ' + e, 'err');
+    }
+  });
+  $('viewerChatInput').addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') $('btnViewerSendChat').click();
+  });
+
+  $('btnHostSendChat').addEventListener('click', async () => {
+    if (!hostRunning || !isTauri || !invoke) {
+      toast('请先启动本机被控服务', 'err');
+      return;
+    }
+    const text = $('hostChatInput').value.trim();
+    if (!text) return;
+    try {
+      await invoke('host_send_chat', { text });
+      $('hostChatInput').value = '';
+      appendChatBubble('hostChatHistory', '本机回复', text, true);
+    } catch (e) {
+      toast('发送回复失败: ' + e, 'err');
+    }
+  });
+  $('hostChatInput').addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') $('btnHostSendChat').click();
   });
 
   $('btnRecordSession').addEventListener('click', async () => {
@@ -1651,7 +1836,7 @@ window.addEventListener('DOMContentLoaded', () => {
   }
 
   function sendMouseNorm(action, button, nx, ny, wheelDelta = 0) {
-    if (!connected) return;
+    if (!connected || sessionViewOnly) return;
     if (isTauri && invoke) {
       invoke('remote_mouse_norm', { action, button, normX: nx, normY: ny, wheelDelta }).catch(() => {});
     } else if (action === 1) {
@@ -1775,6 +1960,7 @@ window.addEventListener('DOMContentLoaded', () => {
     if (!connected || !isTauri || !invoke) return;
     // Allow Escape to exit fullscreen naturally when in fullscreen
     if (ev.key === 'Escape' && document.fullscreenElement) return;
+    if (sessionViewOnly) return;
     ev.preventDefault();
 
     const { ctrl, meta, flags } = computeRemoteModifiers(ev);
@@ -2026,6 +2212,26 @@ window.addEventListener('DOMContentLoaded', () => {
     return cleanDir ? `${cleanDir}/${cleanName}` : cleanName;
   }
 
+  async function downloadRemoteDirZip(relPath, folderName) {
+    if (!connected || !isTauri || !invoke) {
+      toast('文件夹打包 ZIP 下载请使用桌面端连接', 'err');
+      return;
+    }
+    try {
+      showTransferProgress(`📦 正在打包并流式下载 ${folderName}.zip`, 0, 1, 0, true);
+      const t0 = performance.now();
+      const res = await invoke('remote_download_dir_zip', { remotePath: relPath });
+      const sec = Math.max(0.01, (performance.now() - t0) / 1000);
+      const speed = (res.bytes / (1024 * 1024)) / sec;
+      showTransferProgress(`✓ 文件夹打包下载完成 ${folderName}.zip`, res.bytes, Math.max(1, res.bytes), speed, false);
+      log(`文件夹 ZIP 下载完成: ${res.localPath} (${formatBytes(res.bytes)}, SHA256=${res.sha256.slice(0, 16)}...)`);
+      toast(`已保存至 ${res.localPath}`, 'ok');
+    } catch (e) {
+      showTransferProgress(`✕ 打包下载中断 (${folderName}.zip)`, 0, 1, 0, false);
+      toast('文件夹下载中断: ' + e, 'err');
+    }
+  }
+
   async function downloadRemoteEntry(relPath, fileName) {
     if (!connected) {
       toast('请先连接远端设备', 'err');
@@ -2178,6 +2384,15 @@ window.addEventListener('DOMContentLoaded', () => {
           downloadRemoteEntry(entryRelPath, f.name);
         });
         right.appendChild(dlBtn);
+      } else if (isTauri) {
+        const zipBtn = document.createElement('button');
+        zipBtn.type = 'button';
+        zipBtn.className = 'btn xs ghost';
+        zipBtn.textContent = '⬇ 打包 (.zip)';
+        zipBtn.addEventListener('click', () => {
+          downloadRemoteDirZip(entryRelPath, f.name);
+        });
+        right.appendChild(zipBtn);
       }
 
       if (isTauri) {
@@ -2549,6 +2764,24 @@ window.addEventListener('DOMContentLoaded', () => {
           await invoke('local_clipboard_set', { text: txt }).catch(() => {});
           log(`剪贴板已无感同步自远端 (${txt.length} 字符)`);
         });
+        listen('remote-chat-msg', (event) => {
+          const m = event.payload || {};
+          if (!m.text) return;
+          appendChatBubble('viewerChatHistory', m.sender || '被控主机', m.text, false);
+          if ($('viewerChatDrawer').style.display !== 'flex') {
+            unreadViewerChats++;
+            $('btnChatToggle').classList.add('active');
+            $('btnChatToggle').textContent = `💬 聊天 (${unreadViewerChats})`;
+            toast(`💬 ${m.sender || '被控主机'}: ${m.text.slice(0, 40)}`);
+          }
+        });
+        listen('host-chat-msg', (event) => {
+          const m = event.payload || {};
+          if (!m.text) return;
+          $('hostChatWrap').style.display = 'block';
+          appendChatBubble('hostChatHistory', m.sender || '远控端', m.text, false);
+          toast(`💬 收到远控消息 (${m.sender || '远控端'}): ${m.text.slice(0, 40)}`);
+        });
         listen('file-transfer-progress', (event) => {
           const p = event.payload || {};
           if (p.direction === 'download') {
@@ -2560,6 +2793,7 @@ window.addEventListener('DOMContentLoaded', () => {
         await invoke('set_close_to_tray', { enabled: $('hostCloseToTray').checked }).catch(() => {});
         const info = await invoke('get_platform_info');
         localOs = info.os || localOs;
+        currentAppVersion = info.version || currentAppVersion;
         updateKeyMapBtn();
         if (typeof info.osAutoStart === 'boolean') {
           $('hostOsAutoStart').checked = info.osAutoStart;

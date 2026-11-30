@@ -15,8 +15,8 @@ use crate::input::{create_injector, InputInjector};
 use crate::power::{set_thread_prevent_sleep, SleepInhibitor};
 use ctd_protocol::{
     read_frame, read_frame_opt_cipher, write_frame, write_frame_opt_cipher, ChannelId,
-    CursorStatePacket, DownloadChunkReq, FileActionPayload, HelloAckPayload, HelloPayload,
-    KeyEventPacket, MonitorInfo, MonitorSelectAckPayload, MouseEventPacket, MsgType,
+    ChatMessagePayload, CursorStatePacket, DownloadChunkReq, FileActionPayload, HelloAckPayload,
+    HelloPayload, KeyEventPacket, MonitorInfo, MonitorSelectAckPayload, MouseEventPacket, MsgType,
     PrivacyAckPayload, SendCipher, ServerE2eeHandshake, UploadChunkMeta, FILE_CHUNK_SIZE,
 };
 use serde::{Deserialize, Serialize};
@@ -82,6 +82,8 @@ pub struct HostConfig {
     pub token: String,
     #[serde(default)]
     pub unattended_token: String,
+    #[serde(default)]
+    pub view_only_token: String,
     pub device_id: String,
     #[serde(default)]
     pub device_secret: String,
@@ -105,6 +107,8 @@ pub struct HostConfig {
     pub allow_privacy_mode: bool,
     #[serde(default = "default_true")]
     pub lan_discovery: bool,
+    #[serde(default = "default_true")]
+    pub require_e2ee: bool,
 }
 
 impl Default for HostConfig {
@@ -113,6 +117,7 @@ impl Default for HostConfig {
             bind_addr: "0.0.0.0:19800".to_string(),
             token: "demo123".to_string(),
             unattended_token: String::new(),
+            view_only_token: String::new(),
             device_id: "888100200".to_string(),
             device_secret: String::new(),
             device_name: std::env::consts::OS.to_string(),
@@ -129,11 +134,13 @@ impl Default for HostConfig {
             allow_audio: true,
             allow_privacy_mode: true,
             lan_discovery: true,
+            require_e2ee: true,
         }
     }
 }
 
 pub type PrivacyCallback = Arc<dyn Fn(bool) -> Result<bool, String> + Send + Sync>;
+pub type ChatCallback = Arc<dyn Fn(ChatMessagePayload) + Send + Sync>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -214,15 +221,20 @@ fn constant_time_token_eq(a: &str, b: &str) -> bool {
     diff == 0 && a.len() == b.len()
 }
 
-fn verify_host_token(provided: &str, cfg: &HostConfig) -> bool {
+/// Returns `Some(false)` for full-access passwords, `Some(true)` for view-only password, or `None` if invalid.
+fn verify_host_token_role(provided: &str, cfg: &HostConfig) -> Option<bool> {
     if !cfg.token.is_empty() && constant_time_token_eq(provided, &cfg.token) {
-        return true;
+        return Some(false);
     }
     let perm = cfg.unattended_token.trim();
     if !perm.is_empty() && constant_time_token_eq(provided, perm) {
-        return true;
+        return Some(false);
     }
-    false
+    let vo = cfg.view_only_token.trim();
+    if !vo.is_empty() && constant_time_token_eq(provided, vo) {
+        return Some(true);
+    }
+    None
 }
 
 fn compute_ownership_proof(device_id: &str, device_secret: &str) -> Option<String> {
@@ -259,11 +271,13 @@ struct SharedState {
     frame_tx: broadcast::Sender<(u8, Vec<u8>)>,
     cursor_tx: broadcast::Sender<[u8; 6]>,
     clipboard_tx: broadcast::Sender<Vec<u8>>,
+    chat_tx: broadcast::Sender<Vec<u8>>,
     audio_tx: broadcast::Sender<Vec<u8>>,
     audio_listeners: Arc<AtomicUsize>,
     audio_supported: bool,
     privacy_active: AtomicBool,
     privacy_cb: std::sync::RwLock<Option<PrivacyCallback>>,
+    chat_cb: std::sync::RwLock<Option<ChatCallback>>,
     force_keyframe: AtomicBool,
     stream_max_w: AtomicU32,
     stream_quality: AtomicU8,
@@ -335,6 +349,13 @@ impl HostHandle {
         }
         std::fs::create_dir_all(&cfg.file_root)
             .map_err(|e| format!("create file_root {:?}: {}", cfg.file_root, e))?;
+        if let Ok(rd) = std::fs::read_dir(&cfg.file_root) {
+            for item in rd.flatten() {
+                if item.file_name().to_string_lossy().starts_with(".ctdtemp_") {
+                    let _ = std::fs::remove_file(item.path());
+                }
+            }
+        }
 
         let listener = TcpListener::bind(&cfg.bind_addr)
             .await
@@ -359,6 +380,7 @@ impl HostHandle {
         let (frame_tx, _) = broadcast::channel(3);
         let (cursor_tx, _) = broadcast::channel(16);
         let (clipboard_tx, _) = broadcast::channel(8);
+        let (chat_tx, _) = broadcast::channel(16);
         let (audio_tx, _) = broadcast::channel(16);
         let audio_listeners = Arc::new(AtomicUsize::new(0));
         let audio_supported = is_audio_loopback_supported(cfg.force_synthetic);
@@ -395,11 +417,13 @@ impl HostHandle {
             frame_tx,
             cursor_tx,
             clipboard_tx,
+            chat_tx,
             audio_tx: audio_tx.clone(),
             audio_listeners: audio_listeners.clone(),
             audio_supported,
             privacy_active: AtomicBool::new(false),
             privacy_cb: std::sync::RwLock::new(None),
+            chat_cb: std::sync::RwLock::new(None),
             force_keyframe: AtomicBool::new(true),
             running: running.clone(),
             cap_thread: std::sync::OnceLock::new(),
@@ -676,6 +700,27 @@ impl HostHandle {
         }
     }
 
+    pub fn set_chat_handler(&self, cb: ChatCallback) {
+        if let Ok(mut g) = self.state.chat_cb.write() {
+            *g = Some(cb);
+        }
+    }
+
+    pub fn send_chat(&self, sender: &str, text: &str) {
+        let clean = text.trim();
+        if clean.is_empty() {
+            return;
+        }
+        let msg = ChatMessagePayload {
+            sender: sender.to_string(),
+            text: clean.chars().take(2000).collect(),
+            ts_ms: now_us() / 1000,
+        };
+        if let Ok(bytes) = serde_json::to_vec(&msg) {
+            let _ = self.state.chat_tx.send(bytes);
+        }
+    }
+
     pub fn set_privacy_mode(&self, enabled: bool) -> Result<bool, String> {
         apply_privacy_state(&self.state, enabled)
     }
@@ -868,7 +913,7 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream) {
                 state.auth_limiter.record_failure();
                 return;
             }
-            // Try temporary token first, then optional unattended permanent token
+            // Try temporary token, unattended permanent token, then optional view-only token
             let mut opened_opt = pending_hs
                 .try_open_first_frame(&state.cfg.token, &h_hdr, &h_ct)
                 .ok();
@@ -876,6 +921,12 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream) {
                 let perm = state.cfg.unattended_token.trim();
                 if !perm.is_empty() {
                     opened_opt = pending_hs.try_open_first_frame(perm, &h_hdr, &h_ct).ok();
+                }
+            }
+            if opened_opt.is_none() {
+                let vo = state.cfg.view_only_token.trim();
+                if !vo.is_empty() {
+                    opened_opt = pending_hs.try_open_first_frame(vo, &h_hdr, &h_ct).ok();
                 }
             }
             let Some((send_c, recv_c, h_pt)) = opened_opt else {
@@ -889,6 +940,10 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream) {
             (Some(recv_c), Some(send_c), hello)
         }
         MsgType::Hello => {
+            if state.cfg.require_e2ee {
+                state.auth_limiter.record_failure();
+                return;
+            }
             let Ok(hello) = serde_json::from_slice::<HelloPayload>(&first_payload) else {
                 return;
             };
@@ -897,12 +952,13 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream) {
         _ => return,
     };
 
-    if !verify_host_token(&hello.token, &state.cfg) {
+    let Some(token_view_only) = verify_host_token_role(&hello.token, &state.cfg) else {
         state.auth_limiter.record_failure();
         return;
-    }
+    };
     state.auth_limiter.record_success();
 
+    let is_view_only = token_view_only || hello.request_view_only;
     let session_id = format!("{:08x}", rand::random::<u32>());
     let is_e2ee = tx_cipher.is_some();
     let wr: WriterGuard = Arc::new(Mutex::new((wr_raw, 1u32, tx_cipher)));
@@ -919,13 +975,14 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream) {
         tile_size: 128,
         capture_backend: state.capture_backend.clone(),
         input_backend: state.injector.backend_name().to_string(),
-        exec_enabled: state.cfg.allow_exec,
+        exec_enabled: state.cfg.allow_exec && !is_view_only,
+        view_only: is_view_only,
         codec_probe: serde_json::json!({
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
             "e2ee": is_e2ee,
             "audioSupported": state.audio_supported && state.cfg.allow_audio,
-            "privacySupported": state.cfg.allow_privacy_mode
+            "privacySupported": state.cfg.allow_privacy_mode && !is_view_only
         }),
         monitors,
         active_monitor: state.active_monitor.load(Ordering::Relaxed),
@@ -939,12 +996,18 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream) {
     }
 
     if let Ok(mut sg) = state.active_sessions.write() {
-        sg.insert(session_id.clone(), hello.client_name.clone());
+        let label = if is_view_only {
+            format!("{} (只读)", hello.client_name)
+        } else {
+            hello.client_name.clone()
+        };
+        sg.insert(session_id.clone(), label);
     }
 
     let mut rx_vid = state.frame_tx.subscribe();
     let mut rx_cur = state.cursor_tx.subscribe();
     let mut rx_aud = state.audio_tx.subscribe();
+    let mut rx_chat = state.chat_tx.subscribe();
     let session_audio = Arc::new(AtomicBool::new(false));
     let session_audio_push = session_audio.clone();
     let mut rx_clip_opt = if hello.supports_clip_push {
@@ -962,6 +1025,13 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream) {
             tokio::select! {
                 _ = st_push.stop_notify.notified() => break,
                 _ = st_push.kick_notify.notified() => break,
+                chat_res = rx_chat.recv() => {
+                    if let Ok(chat_bytes) = chat_res {
+                        if send_locked(&wr_push, MsgType::ChatMsg, ChannelId::Control, 0, &chat_bytes).await.is_err() {
+                            break;
+                        }
+                    }
+                }
                 aud_res = rx_aud.recv() => {
                     if let Ok(aud_bytes) = aud_res {
                         if session_audio_push.load(Ordering::Acquire) {
@@ -1086,13 +1156,17 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream) {
                 }
             }
             MsgType::MouseEvent => {
-                if let Ok(ev) = MouseEventPacket::deserialize(&payload) {
-                    state.injector.inject_mouse(ev);
+                if !is_view_only {
+                    if let Ok(ev) = MouseEventPacket::deserialize(&payload) {
+                        state.injector.inject_mouse(ev);
+                    }
                 }
             }
             MsgType::KeyEvent => {
-                if let Ok(ev) = KeyEventPacket::deserialize(&payload) {
-                    state.injector.inject_key(ev);
+                if !is_view_only {
+                    if let Ok(ev) = KeyEventPacket::deserialize(&payload) {
+                        state.injector.inject_key(ev);
+                    }
                 }
             }
             MsgType::ScreenshotReq if payload.len() >= 4 => {
@@ -1137,15 +1211,17 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream) {
             }
             MsgType::ClipboardData => {
                 let txt = String::from_utf8_lossy(&payload).to_string();
-                if !txt.is_empty() {
-                    let digest: [u8; 32] = Sha256::digest(txt.as_bytes()).into();
-                    if let Ok(mut g) = state.last_clip_hash.lock() {
-                        *g = (true, digest);
+                if !is_view_only {
+                    if !txt.is_empty() {
+                        let digest: [u8; 32] = Sha256::digest(txt.as_bytes()).into();
+                        if let Ok(mut g) = state.last_clip_hash.lock() {
+                            *g = (true, digest);
+                        }
                     }
+                    *state.clipboard.write().await = txt.clone();
+                    let txt_os = txt.clone();
+                    let _ = tokio::task::spawn_blocking(move || clipboard::set_text(&txt_os)).await;
                 }
-                *state.clipboard.write().await = txt.clone();
-                let txt_os = txt.clone();
-                let _ = tokio::task::spawn_blocking(move || clipboard::set_text(&txt_os)).await;
                 let _ = send_locked(
                     &wr,
                     MsgType::ClipboardData,
@@ -1172,9 +1248,13 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream) {
             }
             MsgType::ClipboardImageData => {
                 let len_bytes = (payload.len() as u32).to_le_bytes();
-                *state.clipboard_png.write().await = payload.clone();
-                let png_os = payload;
-                let _ = tokio::task::spawn_blocking(move || clipboard::set_image_png(&png_os)).await;
+                if !is_view_only {
+                    *state.clipboard_png.write().await = payload.clone();
+                    let png_os = payload;
+                    let _ =
+                        tokio::task::spawn_blocking(move || clipboard::set_image_png(&png_os))
+                            .await;
+                }
                 let _ = send_locked(
                     &wr,
                     MsgType::ClipboardImageData,
@@ -1192,7 +1272,12 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream) {
                         .await;
             }
             MsgType::FileUploadReq => {
-                let resp = handle_file_upload(&state.cfg.file_root, &payload);
+                let resp = if is_view_only {
+                    serde_json::json!({ "ok": false, "error": "只读观看模式禁止上传或修改文件" })
+                        .to_string()
+                } else {
+                    handle_file_upload(&state.cfg.file_root, &payload)
+                };
                 let _ = send_locked(
                     &wr,
                     MsgType::FileUploadResp,
@@ -1203,13 +1288,17 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream) {
                 .await;
             }
             MsgType::FileUploadChunk => {
-                let root = state.cfg.file_root.clone();
-                let resp =
+                let resp = if is_view_only {
+                    serde_json::json!({ "ok": false, "error": "只读观看模式禁止上传或修改文件" })
+                        .to_string()
+                } else {
+                    let root = state.cfg.file_root.clone();
                     tokio::task::spawn_blocking(move || handle_file_upload_chunk(&root, &payload))
                         .await
                         .unwrap_or_else(|e| {
                             serde_json::json!({ "ok": false, "error": e.to_string() }).to_string()
-                        });
+                        })
+                };
                 let _ = send_locked(
                     &wr,
                     MsgType::FileUploadChunkAck,
@@ -1243,12 +1332,13 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream) {
             }
             MsgType::FileActionReq => {
                 let root = state.cfg.file_root.clone();
-                let resp =
-                    tokio::task::spawn_blocking(move || handle_file_action(&root, &payload))
-                        .await
-                        .unwrap_or_else(|e| {
-                            serde_json::json!({ "ok": false, "error": e.to_string() }).to_string()
-                        });
+                let resp = tokio::task::spawn_blocking(move || {
+                    handle_file_action(&root, &payload, is_view_only)
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    serde_json::json!({ "ok": false, "error": e.to_string() }).to_string()
+                });
                 let _ = send_locked(
                     &wr,
                     MsgType::FileActionResp,
@@ -1259,8 +1349,12 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream) {
                 .await;
             }
             MsgType::ExecReq => {
-                let json_str = String::from_utf8_lossy(&payload);
-                let resp = handle_guarded_exec(&state.cfg, &json_str).await;
+                let resp = if is_view_only {
+                    serde_json::json!({ "ok": false, "allowed": false, "error": "只读观看模式禁止执行命令" }).to_string()
+                } else {
+                    let json_str = String::from_utf8_lossy(&payload);
+                    handle_guarded_exec(&state.cfg, &json_str).await
+                };
                 let _ =
                     send_locked(&wr, MsgType::ExecResp, ChannelId::Control, 0, resp.as_bytes())
                         .await;
@@ -1282,7 +1376,13 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream) {
             }
             MsgType::PrivacyControl => {
                 let want = !payload.is_empty() && payload[0] != 0;
-                let ack = if want && !state.cfg.allow_privacy_mode {
+                let ack = if is_view_only {
+                    PrivacyAckPayload {
+                        ok: false,
+                        enabled: state.privacy_active.load(Ordering::Relaxed),
+                        message: "只读观看模式禁止切换隐私屏".into(),
+                    }
+                } else if want && !state.cfg.allow_privacy_mode {
                     PrivacyAckPayload {
                         ok: false,
                         enabled: state.privacy_active.load(Ordering::Relaxed),
@@ -1311,6 +1411,24 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream) {
                         &bytes,
                     )
                     .await;
+                }
+            }
+            MsgType::ChatMsg => {
+                if let Ok(mut chat) = serde_json::from_slice::<ChatMessagePayload>(&payload) {
+                    chat.text = chat.text.trim().chars().take(2000).collect();
+                    if !chat.text.is_empty() {
+                        if chat.sender.trim().is_empty() {
+                            chat.sender = hello.client_name.clone();
+                        }
+                        if chat.ts_ms == 0 {
+                            chat.ts_ms = now_us() / 1000;
+                        }
+                        if let Ok(g) = state.chat_cb.read() {
+                            if let Some(ref cb) = *g {
+                                cb(chat);
+                            }
+                        }
+                    }
                 }
             }
             _ => {}
@@ -1374,7 +1492,7 @@ fn handle_file_list(root: &Path, rel: &str) -> String {
     let mut entries = Vec::new();
     for item in rd.flatten() {
         let name = item.file_name().to_string_lossy().to_string();
-        if name.ends_with(".ctdpart") {
+        if name.ends_with(".ctdpart") || name.starts_with(".ctdtemp_") {
             continue;
         }
         let meta = item.metadata().ok();
@@ -1623,13 +1741,18 @@ fn handle_file_download_chunk(root: &Path, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-fn handle_file_action(root: &Path, payload: &[u8]) -> String {
+fn handle_file_action(root: &Path, payload: &[u8], is_view_only: bool) -> String {
     let Ok(act) = serde_json::from_slice::<FileActionPayload>(payload) else {
         return serde_json::json!({ "ok": false, "error": "Invalid file action JSON" }).to_string();
     };
     let clean_rel = act.path.trim().trim_matches(['/', '\\']);
     if clean_rel.is_empty() || clean_rel == "." {
         return serde_json::json!({ "ok": false, "error": "Target relative path cannot be empty" })
+            .to_string();
+    }
+    let is_temp_zip_cleanup = act.action == "delete" && clean_rel.starts_with(".ctdtemp_") && clean_rel.ends_with(".zip");
+    if is_view_only && act.action != "packDirZip" && !is_temp_zip_cleanup {
+        return serde_json::json!({ "ok": false, "error": "只读观看模式禁止修改或删除远端文件" })
             .to_string();
     }
     let target = match resolve_sandboxed(root, clean_rel) {
@@ -1642,6 +1765,29 @@ fn handle_file_action(root: &Path, payload: &[u8]) -> String {
     }
 
     match act.action.as_str() {
+        "packDirZip" => {
+            if !target.is_dir() {
+                return serde_json::json!({ "ok": false, "error": "Target is not a directory" })
+                    .to_string();
+            }
+            let temp_name = format!(".ctdtemp_{:08x}.zip", rand::random::<u32>());
+            let zip_dest = root.join(&temp_name);
+            let folder_name = target
+                .file_name()
+                .map(|n| format!("{}.zip", n.to_string_lossy()))
+                .unwrap_or_else(|| "folder.zip".to_string());
+            match crate::zip_util::pack_directory_store_zip(&target, &zip_dest) {
+                Ok(bytes) => serde_json::json!({
+                    "ok": true,
+                    "action": "packDirZip",
+                    "zipRelPath": temp_name,
+                    "zipName": folder_name,
+                    "bytes": bytes
+                })
+                .to_string(),
+                Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
+            }
+        }
         "mkdir" => match std::fs::create_dir_all(&target) {
             Ok(_) => serde_json::json!({ "ok": true, "action": "mkdir", "path": clean_rel }).to_string(),
             Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),

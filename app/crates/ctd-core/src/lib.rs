@@ -8,6 +8,7 @@ pub mod discovery;
 pub mod host;
 pub mod input;
 pub mod power;
+pub mod zip_util;
 
 pub use client::RemoteClient;
 pub use host::{HostConfig, HostHandle, HostStatus};

@@ -7,10 +7,10 @@ use crate::capture::now_us;
 use base64::Engine;
 use ctd_protocol::{
     connect_via_relay, frame_flags, lookup_lan_via_relay, read_frame, read_frame_opt_cipher,
-    write_frame, write_frame_opt_cipher, ChannelId, CursorStatePacket, DownloadChunkReq,
-    E2eeClientHandshake, FileActionPayload, HelloAckPayload, HelloPayload, KeyEventPacket,
-    MonitorSelectAckPayload, MouseEventPacket, MsgType, PrivacyAckPayload, RecvCipher, SendCipher,
-    TileEncoding, UploadChunkMeta, VideoTileFramePacket, FILE_CHUNK_SIZE,
+    write_frame, write_frame_opt_cipher, ChannelId, ChatMessagePayload, CursorStatePacket,
+    DownloadChunkReq, E2eeClientHandshake, FileActionPayload, HelloAckPayload, HelloPayload,
+    KeyEventPacket, MonitorSelectAckPayload, MouseEventPacket, MsgType, PrivacyAckPayload,
+    RecvCipher, SendCipher, TileEncoding, UploadChunkMeta, VideoTileFramePacket, FILE_CHUNK_SIZE,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -33,6 +33,8 @@ pub struct ConnectParams {
     pub client_name: Option<String>,
     pub initial_max_width: Option<u16>,
     pub initial_quality: Option<u8>,
+    #[serde(default)]
+    pub request_view_only: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,6 +119,7 @@ async fn perform_e2ee_hello(
     mut stream: TcpStream,
     token: &str,
     client_name: &str,
+    request_view_only: bool,
 ) -> Result<(TcpStream, HelloAckPayload, SendCipher, RecvCipher), String> {
     let (hs, init_bytes) = E2eeClientHandshake::new();
     write_frame(
@@ -144,6 +147,7 @@ async fn perform_e2ee_hello(
         client_name: client_name.to_string(),
         token: token.to_string(),
         supports_clip_push: true,
+        request_view_only,
     };
     let hello_bytes = serde_json::to_vec(&hello).map_err(|e| e.to_string())?;
     write_frame_opt_cipher(
@@ -214,13 +218,14 @@ impl RemoteClient {
         })
     }
 
-    pub async fn connect_streaming<F, A, C, R, P, D>(
+    pub async fn connect_streaming<F, A, C, R, P, M, D>(
         params: &ConnectParams,
         on_raw_frame: F,
         on_raw_audio: A,
         on_cursor: C,
         on_rtt: R,
         on_clipboard: P,
+        on_chat: M,
         on_disconnect: D,
     ) -> Result<Self, String>
     where
@@ -229,12 +234,14 @@ impl RemoteClient {
         C: Fn(CursorPushEvent) + Send + Sync + 'static,
         R: Fn(f64) + Send + Sync + 'static,
         P: Fn(String) + Send + Sync + 'static,
+        M: Fn(ChatMessagePayload) + Send + Sync + 'static,
         D: Fn(String) + Send + Sync + 'static,
     {
         let cname = params
             .client_name
             .as_deref()
             .unwrap_or("CopyToDesk-Desktop");
+        let want_vo = params.request_view_only.unwrap_or(false);
 
         let (stream, ack, mut send_cipher, mut recv_cipher, route, endpoint) =
             if let (Some(relay), Some(dev)) = (&params.relay_addr, &params.device_id) {
@@ -248,7 +255,7 @@ impl RemoteClient {
                             let _ = s.set_nodelay(true);
                             if let Ok(Ok((s2, ack, sc, rc))) = timeout(
                                 Duration::from_millis(650),
-                                perform_e2ee_hello(s, &params.token, cname),
+                                perform_e2ee_hello(s, &params.token, cname, want_vo),
                             )
                             .await
                             {
@@ -264,21 +271,23 @@ impl RemoteClient {
                             .await
                             .map_err(|e| e.to_string())?;
                         let (s2, ack, sc, rc) =
-                            perform_e2ee_hello(s, &params.token, cname).await?;
+                            perform_e2ee_hello(s, &params.token, cname, want_vo).await?;
                         (s2, ack, sc, rc, "relay".to_string(), relay.clone())
                     }
                 } else {
                     let addr = params.direct_addr.as_deref().unwrap_or("127.0.0.1:19800");
                     let s = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
                     let _ = s.set_nodelay(true);
-                    let (s2, ack, sc, rc) = perform_e2ee_hello(s, &params.token, cname).await?;
+                    let (s2, ack, sc, rc) =
+                        perform_e2ee_hello(s, &params.token, cname, want_vo).await?;
                     (s2, ack, sc, rc, "direct".to_string(), addr.to_string())
                 }
             } else {
                 let addr = params.direct_addr.as_deref().unwrap_or("127.0.0.1:19800");
                 let s = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
                 let _ = s.set_nodelay(true);
-                let (s2, ack, sc, rc) = perform_e2ee_hello(s, &params.token, cname).await?;
+                let (s2, ack, sc, rc) =
+                    perform_e2ee_hello(s, &params.token, cname, want_vo).await?;
                 (s2, ack, sc, rc, "direct".to_string(), addr.to_string())
             };
 
@@ -354,6 +363,11 @@ impl RemoteClient {
                     MsgType::AudioFrame => {
                         if payload.len() >= 12 {
                             on_raw_audio(payload);
+                        }
+                    }
+                    MsgType::ChatMsg => {
+                        if let Ok(chat) = serde_json::from_slice::<ChatMessagePayload>(&payload) {
+                            on_chat(chat);
                         }
                     }
                     MsgType::Pong if payload.len() >= 8 => {
@@ -475,6 +489,20 @@ impl RemoteClient {
             )
             .await?;
         serde_json::from_slice(&resp).map_err(|e| e.to_string())
+    }
+
+    pub fn send_chat(&self, sender: &str, text: &str) -> Result<(), String> {
+        let clean = text.trim();
+        if clean.is_empty() {
+            return Ok(());
+        }
+        let msg = ChatMessagePayload {
+            sender: sender.to_string(),
+            text: clean.chars().take(2000).collect(),
+            ts_ms: now_us() / 1000,
+        };
+        let bytes = serde_json::to_vec(&msg).map_err(|e| e.to_string())?;
+        self.send_fast(MsgType::ChatMsg, ChannelId::Control, bytes)
     }
 
     pub async fn select_monitor(&self, index: u16) -> Result<MonitorSelectAckPayload, String> {
@@ -888,6 +916,51 @@ impl RemoteClient {
         })
     }
 
+    pub async fn download_dir_as_zip_to_path<P>(
+        &self,
+        remote_dir: &str,
+        local_zip_dest: &Path,
+        on_progress: P,
+    ) -> Result<DownloadResult, String>
+    where
+        P: FnMut(u64, u64),
+    {
+        let req = FileActionPayload {
+            action: "packDirZip".to_string(),
+            path: remote_dir.to_string(),
+            new_name: None,
+        };
+        let payload = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
+        let resp = self
+            .request_rpc(
+                MsgType::FileActionReq,
+                MsgType::FileActionResp,
+                ChannelId::File,
+                payload,
+                60_000,
+            )
+            .await?;
+        let val: serde_json::Value = serde_json::from_slice(&resp).map_err(|e| e.to_string())?;
+        if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            let err = val
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Failed to pack remote folder as ZIP");
+            return Err(err.to_string());
+        }
+        let zip_rel = val
+            .get("zipRelPath")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Missing zipRelPath".to_string())?
+            .to_string();
+
+        let dl_res = self
+            .download_file_to_path(&zip_rel, local_zip_dest, on_progress)
+            .await;
+        let _ = self.file_action("delete", &zip_rel, None).await;
+        dl_res
+    }
+
     pub async fn exec_guarded(&self, command: &str, timeout_ms: u32) -> Result<String, String> {
         let body =
             serde_json::json!({ "command": command, "timeoutMs": timeout_ms }).to_string();
@@ -928,6 +1001,7 @@ mod tests {
             bind_addr: "127.0.0.1:0".into(),
             token: "p2-temp-secret".into(),
             unattended_token: "p2-unattended-perm".into(),
+            view_only_token: "v1-readonly-demo".into(),
             device_id: "999888777".into(),
             device_secret: "owner-secret-123".into(),
             device_name: "TestHost".into(),
@@ -944,6 +1018,7 @@ mod tests {
             allow_audio: true,
             allow_privacy_mode: true,
             lan_discovery: false,
+            require_e2ee: true,
         };
         let host = HostHandle::start(cfg).await.unwrap();
         let privacy_flag = Arc::new(AtomicBool::new(false));
@@ -951,6 +1026,13 @@ mod tests {
         host.set_privacy_handler(Arc::new(move |en| {
             privacy_flag_cb.store(en, Ordering::Release);
             Ok(en)
+        }));
+        let host_rx_chat = Arc::new(Mutex::new(String::new()));
+        let host_rx_chat_cb = host_rx_chat.clone();
+        host.set_chat_handler(Arc::new(move |msg| {
+            if let Ok(mut g) = host_rx_chat_cb.try_lock() {
+                *g = msg.text;
+            }
         }));
         let addr = host.status().bind_addr;
 
@@ -963,23 +1045,35 @@ mod tests {
             client_name: Some("BadClient".into()),
             initial_max_width: Some(640),
             initial_quality: Some(60),
+            request_view_only: None,
         };
         assert!(
-            RemoteClient::connect_streaming(&bad_params, |_| {}, |_| {}, |_| {}, |_| {}, |_| {}, |_| {})
-                .await
-                .is_err()
+            RemoteClient::connect_streaming(
+                &bad_params,
+                |_| {},
+                |_| {},
+                |_| {},
+                |_| {},
+                |_| {},
+                |_| {},
+                |_| {}
+            )
+            .await
+            .is_err()
         );
 
         // 2. Unattended permanent password establishes E2EE session & lists 2 synthetic monitors
         let perm_params = ConnectParams {
             token: "p2-unattended-perm".into(),
             client_name: Some("UnattendedViewer".into()),
-            ..bad_params
+            ..bad_params.clone()
         };
         let disc_fired = Arc::new(AtomicBool::new(false));
         let disc_flag = disc_fired.clone();
         let clip_pushed = Arc::new(Mutex::new(String::new()));
         let clip_pushed_cb = clip_pushed.clone();
+        let client_rx_chat = Arc::new(Mutex::new(String::new()));
+        let client_rx_chat_cb = client_rx_chat.clone();
         let got_raw_frame = Arc::new(AtomicBool::new(false));
         let got_raw_cb = got_raw_frame.clone();
         let got_audio_frame = Arc::new(AtomicBool::new(false));
@@ -1003,6 +1097,11 @@ mod tests {
             move |txt| {
                 if let Ok(mut g) = clip_pushed_cb.try_lock() {
                     *g = txt;
+                }
+            },
+            move |chat| {
+                if let Ok(mut g) = client_rx_chat_cb.try_lock() {
+                    *g = chat.text;
                 }
             },
             move |_| {
@@ -1044,9 +1143,17 @@ mod tests {
         assert_eq!(dl_res.sha256, expected_sha);
         assert_eq!(std::fs::read(&dl_target).unwrap(), big_data);
 
-        // 5. Sandbox file actions (mkdir + rename + delete) & PNG image clipboard sync
+        // 5. Sandbox file actions (mkdir + zip download + rename + delete) & PNG image clipboard sync
         let mk = client.file_action("mkdir", "docs_v070", None).await.unwrap();
         assert!(mk.contains("\"ok\":true"));
+
+        let zip_target = client_dl.join("sub.zip");
+        let zip_dl = client
+            .download_dir_as_zip_to_path("sub", &zip_target, |_, _| {})
+            .await
+            .unwrap();
+        assert!(zip_dl.bytes > 60);
+
         let rn = client
             .file_action("rename", "sub/big_binary.bin", Some("renamed.bin".into()))
             .await
@@ -1057,6 +1164,45 @@ mod tests {
             .await
             .unwrap();
         assert!(rm.contains("\"ok\":true"));
+
+        // 5d. Bidirectional E2EE Chat + View-Only password enforcement
+        client.send_chat("Viewer", "hello host v1.0").unwrap();
+        host.send_chat("Host", "welcome viewer v1.0");
+        for _ in 0..25 {
+            if host_rx_chat.lock().await.as_str() == "hello host v1.0"
+                && client_rx_chat.lock().await.as_str() == "welcome viewer v1.0"
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(host_rx_chat.lock().await.as_str(), "hello host v1.0");
+        assert_eq!(client_rx_chat.lock().await.as_str(), "welcome viewer v1.0");
+
+        let vo_params = ConnectParams {
+            token: "v1-readonly-demo".into(),
+            client_name: Some("DemoGuest".into()),
+            ..bad_params
+        };
+        let vo_client = RemoteClient::connect_streaming(
+            &vo_params,
+            |_| {},
+            |_| {},
+            |_| {},
+            |_| {},
+            |_| {},
+            |_| {},
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(vo_client.info.ack.view_only);
+        let blocked_mk = vo_client
+            .file_action("mkdir", "should_fail_readonly", None)
+            .await
+            .unwrap();
+        assert!(blocked_mk.contains("\"ok\":false"));
+        vo_client.disconnect();
 
         let (_, _, mini_png) =
             crate::codec::encode_full_screenshot(&vec![200u8; 4 * 4 * 4], 4, 4, 0, 80, true)

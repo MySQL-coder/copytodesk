@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 /**
- * CopyToDesk Phase 2 MCP Server (Zero-Dependency Node.js 24)
- * Speaks JSON-RPC 2.0 (MCP over stdio).
- * Supports direct LAN/loopback connection OR NAT-traversing Relay tunnel (--relay-host/--relay-port/--device-id).
- * Exposes 13 tools: GUI Computer Use (7) + Clipboard (2) + File Transfer w/ SHA-256 (3) + Guarded Exec (1).
+ * CopyToDesk v1.0.0 MCP Server (Zero-Dependency Node.js 20/24+)
+ * Speaks JSON-RPC 2.0 (MCP over stdio) with full End-to-End Encryption:
+ *   - Ephemeral X25519 ECDH + HKDF-SHA256 (bound to token) + ChaCha20-Poly1305 AEAD
+ *   - Direct LAN/loopback connection OR NAT-traversing Relay tunnel (--relay-host/--relay-port/--device-id)
+ *   - Exposes 14 tools: GUI Computer Use (7) + Clipboard (2) + File Transfer w/ SHA-256 (3) + Guarded Exec (1) + Chat (1).
  */
 import net from 'node:net';
 import fs from 'node:fs';
@@ -12,11 +13,17 @@ import crypto from 'node:crypto';
 import readline from 'node:readline';
 
 const MAGIC = 0x31445443; // "CTD1"
+const PROTOCOL_VERSION = 1;
+const FLAG_ENCRYPTED = 1 << 3;
+const X25519_SPKI_PREFIX = Buffer.from('302a300506032b656e032100', 'hex');
+
 const MSG = {
   HELLO: 0x01,
   HELLO_ACK: 0x02,
   PING: 0x03,
   PONG: 0x04,
+  E2EE_INIT: 0x05,
+  E2EE_ACK: 0x06,
   MOUSE: 0x30,
   KEY: 0x31,
   SCREENSHOT_REQ: 0x40,
@@ -31,6 +38,7 @@ const MSG = {
   FILE_DOWNLOAD_RESP: 0x65,
   EXEC_REQ: 0x70,
   EXEC_RESP: 0x71,
+  CHAT_MSG: 0x90,
 };
 const CH = { CONTROL: 0, INPUT: 3, FILE: 5 };
 
@@ -42,6 +50,8 @@ function parseArgs(argv) {
     relayPort: Number(process.env.COPYTODESK_RELAY_PORT || 19901),
     deviceId: process.env.COPYTODESK_DEVICE_ID || '',
     token: process.env.COPYTODESK_TOKEN || '',
+    plaintext: false,
+    selfTest: false,
     auditPath: process.env.COPYTODESK_AUDIT || path.resolve(process.cwd(), 'logs', 'mcp-audit.jsonl'),
   };
   for (let i = 2; i < argv.length; i++) {
@@ -52,11 +62,100 @@ function parseArgs(argv) {
     else if (argv[i] === '--device-id' && argv[i + 1]) cfg.deviceId = argv[++i];
     else if (argv[i] === '--token' && argv[i + 1]) cfg.token = argv[++i];
     else if (argv[i] === '--audit' && argv[i + 1]) cfg.auditPath = argv[++i];
+    else if (argv[i] === '--plaintext') cfg.plaintext = true;
+    else if (argv[i] === '--selftest-e2ee') cfg.selfTest = true;
   }
   return cfg;
 }
 
+export function buildHeaderAad(version, msgType, flags, channel, seqId) {
+  const aad = Buffer.alloc(8);
+  aad.writeUInt8(version, 0);
+  aad.writeUInt8(msgType, 1);
+  aad.writeUInt8(flags, 2);
+  aad.writeUInt8(channel, 3);
+  aad.writeUInt32LE(seqId >>> 0, 4);
+  return aad;
+}
+
+export function deriveE2eeKeys(sharedSecret, clientPub, hostPub, clientSalt, hostSalt, token) {
+  const tokenHash = crypto.createHash('sha256').update(Buffer.from(token, 'utf8')).digest();
+  const ikm = Buffer.concat([sharedSecret, tokenHash]);
+  const salt = crypto
+    .createHash('sha256')
+    .update(Buffer.from('CTD1-E2EE-SALT-v1', 'utf8'))
+    .update(clientPub)
+    .update(hostPub)
+    .update(clientSalt)
+    .update(hostSalt)
+    .digest();
+  const c2hKey = Buffer.from(crypto.hkdfSync('sha256', ikm, salt, Buffer.from('CTD1-E2EE-C2H-KEY', 'utf8'), 32));
+  const h2cKey = Buffer.from(crypto.hkdfSync('sha256', ikm, salt, Buffer.from('CTD1-E2EE-H2C-KEY', 'utf8'), 32));
+  return { c2hKey, h2cKey };
+}
+
+export class AeadDirectionalCipher {
+  constructor(key32, dir) {
+    this.key = key32;
+    this.dir = dir;
+    this.counter = 0n;
+  }
+
+  seal(msgType, channel, flags, seqId, plaintext) {
+    const encFlags = flags | FLAG_ENCRYPTED;
+    const aad = buildHeaderAad(PROTOCOL_VERSION, msgType, encFlags, channel, seqId);
+    const nonce = Buffer.alloc(12);
+    nonce.writeUInt8(this.dir, 0);
+    nonce.writeBigUInt64LE(this.counter, 4);
+    this.counter = (this.counter + 1n) & 0xffffffffffffffffn;
+
+    const cipher = crypto.createCipheriv('chacha20-poly1305', this.key, nonce, { authTagLength: 16 });
+    cipher.setAAD(aad, { plaintextLength: plaintext.length });
+    const ct = Buffer.concat([cipher.update(plaintext), cipher.final(), cipher.getAuthTag()]);
+    return { encFlags, ct };
+  }
+
+  open(version, msgType, flags, channel, seqId, ciphertext) {
+    if ((flags & FLAG_ENCRYPTED) === 0 || ciphertext.length < 16) {
+      throw new Error('Unencrypted or truncated E2EE frame');
+    }
+    const aad = buildHeaderAad(version, msgType, flags, channel, seqId);
+    const nonce = Buffer.alloc(12);
+    nonce.writeUInt8(this.dir, 0);
+    nonce.writeBigUInt64LE(this.counter, 4);
+    this.counter = (this.counter + 1n) & 0xffffffffffffffffn;
+
+    const body = ciphertext.subarray(0, ciphertext.length - 16);
+    const tag = ciphertext.subarray(ciphertext.length - 16);
+    const decipher = crypto.createDecipheriv('chacha20-poly1305', this.key, nonce, { authTagLength: 16 });
+    decipher.setAAD(aad, { plaintextLength: body.length });
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(body), decipher.final()]);
+  }
+}
+
 const cfg = parseArgs(process.argv);
+
+if (cfg.selfTest) {
+  const cKeys = crypto.generateKeyPairSync('x25519');
+  const hKeys = crypto.generateKeyPairSync('x25519');
+  const cPub = cKeys.publicKey.export({ type: 'spki', format: 'der' }).subarray(12);
+  const hPub = hKeys.publicKey.export({ type: 'spki', format: 'der' }).subarray(12);
+  const cSalt = crypto.randomBytes(16);
+  const hSalt = crypto.randomBytes(16);
+  const shared1 = crypto.diffieHellman({ privateKey: cKeys.privateKey, publicKey: hKeys.publicKey });
+  const shared2 = crypto.diffieHellman({ privateKey: hKeys.privateKey, publicKey: cKeys.publicKey });
+  const k1 = deriveE2eeKeys(shared1, cPub, hPub, cSalt, hSalt, 'v1-secret');
+  const k2 = deriveE2eeKeys(shared2, cPub, hPub, cSalt, hSalt, 'v1-secret');
+  const tx = new AeadDirectionalCipher(k1.c2hKey, 1);
+  const rx = new AeadDirectionalCipher(k2.c2hKey, 1);
+  const msg = Buffer.from('CopyToDesk v1.0.0 E2EE MCP self-test', 'utf8');
+  const { encFlags, ct } = tx.seal(MSG.HELLO, CH.CONTROL, 0, 2, msg);
+  const opened = rx.open(1, MSG.HELLO, encFlags, CH.CONTROL, 2, ct);
+  if (!opened.equals(msg)) process.exit(1);
+  console.log('[OK] MCP E2EE X25519+HKDF+ChaCha20-Poly1305 self-test passed');
+  process.exit(0);
+}
 
 function appendAudit(entry) {
   try {
@@ -73,8 +172,48 @@ class HostClient {
     this.connecting = null;
     this.seq = 0;
     this.rxBuf = Buffer.alloc(0);
+    this.sendCipher = null;
+    this.recvCipher = null;
     this.ack = null;
     this.waiters = new Map();
+  }
+
+  async beginProtocolHandshake() {
+    if (cfg.plaintext) {
+      this.sendRawFrame(MSG.HELLO, CH.CONTROL, Buffer.from(JSON.stringify({ clientName: 'CopyToDesk-MCP', token: cfg.token }), 'utf8'));
+      const payload = await this.waitFor(MSG.HELLO_ACK, 8000);
+      this.ack = JSON.parse(payload.toString('utf8'));
+      return this.ack;
+    }
+
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('x25519');
+    const clientPub = publicKey.export({ type: 'spki', format: 'der' }).subarray(12);
+    const clientSalt = crypto.randomBytes(16);
+    const initPayload = Buffer.concat([clientPub, clientSalt]);
+
+    const e2eeAckWaiter = this.waitFor(MSG.E2EE_ACK, 6000);
+    this.sendRawFrame(MSG.E2EE_INIT, CH.CONTROL, initPayload);
+    const ackRaw = await e2eeAckWaiter;
+    if (ackRaw.length < 48) {
+      throw new Error('Truncated E2EE_ACK from Host');
+    }
+    const hostPub = ackRaw.subarray(0, 32);
+    const hostSalt = ackRaw.subarray(32, 48);
+    const hostKeyObj = crypto.createPublicKey({
+      key: Buffer.concat([X25519_SPKI_PREFIX, hostPub]),
+      format: 'der',
+      type: 'spki',
+    });
+    const sharedSecret = crypto.diffieHellman({ privateKey, publicKey: hostKeyObj });
+    const { c2hKey, h2cKey } = deriveE2eeKeys(sharedSecret, clientPub, hostPub, clientSalt, hostSalt, cfg.token);
+    this.sendCipher = new AeadDirectionalCipher(c2hKey, 1);
+    this.recvCipher = new AeadDirectionalCipher(h2cKey, 2);
+
+    const helloWaiter = this.waitFor(MSG.HELLO_ACK, 6000);
+    this.sendFrame(MSG.HELLO, CH.CONTROL, Buffer.from(JSON.stringify({ clientName: 'CopyToDesk-MCP', token: cfg.token }), 'utf8'));
+    const helloAckBytes = await helloWaiter;
+    this.ack = JSON.parse(helloAckBytes.toString('utf8'));
+    return this.ack;
   }
 
   async ensureConnected() {
@@ -87,14 +226,29 @@ class HostClient {
       let tunnelReady = !cfg.relayHost;
       let handshakeBuf = Buffer.alloc(0);
 
+      this.seq = 0;
+      this.sendCipher = null;
+      this.recvCipher = null;
+      this.rxBuf = Buffer.alloc(0);
+
+      const startCtd = () => {
+        this.beginProtocolHandshake().then((ack) => {
+          this.connecting = null;
+          resolve(ack);
+        }).catch((err) => {
+          this.connecting = null;
+          if (this.sock) this.sock.destroy();
+          reject(err);
+        });
+      };
+
       const s = net.createConnection({ host: targetHost, port: targetPort }, () => {
         s.setNoDelay(true);
         this.sock = s;
-        this.rxBuf = Buffer.alloc(0);
         if (cfg.relayHost) {
           s.write(`CONNECT ${cfg.deviceId}\n`);
         } else {
-          this.sendFrame(MSG.HELLO, CH.CONTROL, Buffer.from(JSON.stringify({ clientName: 'CopyToDesk-MCP', token: cfg.token }), 'utf8'));
+          startCtd();
         }
       });
 
@@ -105,6 +259,8 @@ class HostClient {
       s.on('close', () => {
         this.sock = null;
         this.ack = null;
+        this.sendCipher = null;
+        this.recvCipher = null;
         this.connecting = null;
       });
       s.on('data', (chunk) => {
@@ -121,7 +277,7 @@ class HostClient {
             return;
           }
           tunnelReady = true;
-          this.sendFrame(MSG.HELLO, CH.CONTROL, Buffer.from(JSON.stringify({ clientName: 'CopyToDesk-MCP', token: cfg.token }), 'utf8'));
+          startCtd();
           if (rest.length > 0) {
             this.rxBuf = Buffer.concat([this.rxBuf, rest]);
             this.drainFrames();
@@ -131,30 +287,32 @@ class HostClient {
         this.rxBuf = Buffer.concat([this.rxBuf, chunk]);
         this.drainFrames();
       });
-
-      this.waitFor(MSG.HELLO_ACK, 8000).then((payload) => {
-        this.ack = JSON.parse(payload.toString('utf8'));
-        this.connecting = null;
-        resolve(this.ack);
-      }).catch((err) => {
-        this.connecting = null;
-        reject(err);
-      });
     });
 
     return this.connecting;
   }
 
-  sendFrame(type, ch, payload = Buffer.alloc(0), flags = 0) {
+  sendRawFrame(type, ch, payload = Buffer.alloc(0), flags = 0, seqOverride = null) {
+    const seqId = seqOverride !== null ? seqOverride : (++this.seq);
     const hdr = Buffer.alloc(16);
     hdr.writeUInt32LE(MAGIC, 0);
-    hdr.writeUInt8(1, 4);
+    hdr.writeUInt8(PROTOCOL_VERSION, 4);
     hdr.writeUInt8(type, 5);
     hdr.writeUInt8(flags, 6);
     hdr.writeUInt8(ch, 7);
     hdr.writeUInt32LE(payload.length, 8);
-    hdr.writeUInt32LE(++this.seq, 12);
+    hdr.writeUInt32LE(seqId >>> 0, 12);
     this.sock.write(Buffer.concat([hdr, payload]));
+  }
+
+  sendFrame(type, ch, payload = Buffer.alloc(0), flags = 0) {
+    const seqId = ++this.seq;
+    if (this.sendCipher) {
+      const { encFlags, ct } = this.sendCipher.seal(type, ch, flags, seqId, payload);
+      this.sendRawFrame(type, ch, ct, encFlags, seqId);
+    } else {
+      this.sendRawFrame(type, ch, payload, flags, seqId);
+    }
   }
 
   waitFor(msgType, timeoutMs = 8000) {
@@ -165,7 +323,7 @@ class HostClient {
         this.waiters.set(msgType, cur.filter((x) => x.resolve !== resolve));
         reject(new Error(`Timeout waiting for msg 0x${msgType.toString(16)}`));
       }, timeoutMs);
-      list.push({ resolve: (p) => { clearTimeout(timer); resolve(p); } });
+      list.push({ resolve: (p) => { clearTimeout(timer); resolve(p); }, reject: (e) => { clearTimeout(timer); reject(e); } });
       this.waiters.set(msgType, list);
     });
   }
@@ -177,15 +335,38 @@ class HostClient {
         if (this.sock) this.sock.destroy();
         return;
       }
+      const ver = this.rxBuf.readUInt8(4);
       const type = this.rxBuf.readUInt8(5);
+      const flags = this.rxBuf.readUInt8(6);
+      const ch = this.rxBuf.readUInt8(7);
       const len = this.rxBuf.readUInt32LE(8);
+      const seqId = this.rxBuf.readUInt32LE(12);
       if (this.rxBuf.length < 16 + len) return;
-      const payload = this.rxBuf.subarray(16, 16 + len);
+      const rawPayload = this.rxBuf.subarray(16, 16 + len);
       this.rxBuf = this.rxBuf.subarray(16 + len);
+
+      let payload;
+      try {
+        if (this.recvCipher) {
+          payload = this.recvCipher.open(ver, type, flags, ch, seqId, rawPayload);
+        } else {
+          payload = Buffer.from(rawPayload);
+        }
+      } catch (err) {
+        for (const list of this.waiters.values()) {
+          while (list.length > 0) {
+            const w = list.shift();
+            if (w.reject) w.reject(new Error('E2EE authentication failed (wrong password or tampered stream)'));
+          }
+        }
+        if (this.sock) this.sock.destroy();
+        return;
+      }
+
       const list = this.waiters.get(type);
       if (list && list.length > 0) {
         const w = list.shift();
-        w.resolve(Buffer.from(payload));
+        w.resolve(payload);
       }
     }
   }
@@ -242,7 +423,7 @@ function keyNameToVk(name) {
 const TOOLS = [
   {
     name: 'remote_screen_info',
-    description: 'Get remote desktop resolution, capture/input backend, exec policy, and GPU codec probe info.',
+    description: 'Get remote desktop resolution, capture/input backend, exec policy, E2EE status, and monitor list.',
     inputSchema: { type: 'object', properties: {} },
   },
   {
@@ -354,6 +535,17 @@ const TOOLS = [
       properties: {
         command: { type: 'string' },
         timeoutMs: { type: 'integer', default: 5000 },
+      },
+    },
+  },
+  {
+    name: 'remote_send_chat',
+    description: 'Send an E2EE instant chat notification message to the remote Host desktop.',
+    inputSchema: {
+      type: 'object',
+      required: ['text'],
+      properties: {
+        text: { type: 'string' },
       },
     },
   },
@@ -514,6 +706,16 @@ async function handleToolCall(name, args = {}) {
       appendAudit({ tool: name, command: args.command, allowed: parsed.allowed, ok: parsed.ok, ms: Date.now() - t0 });
       return { isError: !parsed.ok, content: [{ type: 'text', text: respStr }] };
     }
+    if (name === 'remote_send_chat') {
+      const msgObj = {
+        sender: 'CopyToDesk-MCP',
+        text: String(args.text || '').slice(0, 2000),
+        tsMs: Date.now(),
+      };
+      client.sendFrame(MSG.CHAT_MSG, CH.CONTROL, Buffer.from(JSON.stringify(msgObj), 'utf8'));
+      appendAudit({ tool: name, len: msgObj.text.length, ok: true, ms: Date.now() - t0 });
+      return { content: [{ type: 'text', text: `Chat sent (${msgObj.text.length} chars)` }] };
+    }
     throw new Error(`Unknown tool: ${name}`);
   } catch (err) {
     appendAudit({ tool: name, ok: false, error: err.message, ms: Date.now() - t0 });
@@ -560,7 +762,7 @@ rl.on('line', async (line) => {
         result: {
           protocolVersion: '2024-11-05',
           capabilities: { tools: {} },
-          serverInfo: { name: 'copytodesk-mcp', version: '0.2.0' },
+          serverInfo: { name: 'copytodesk-mcp', version: '1.0.0' },
         },
       });
     } else if (method === 'notifications/initialized') {

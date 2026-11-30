@@ -85,6 +85,7 @@ pub enum MsgType {
     ExecResp = 0x71,
     AudioFrame = 0x80,
     AudioControl = 0x81,
+    ChatMsg = 0x90,
 }
 
 impl TryFrom<u8> for MsgType {
@@ -129,6 +130,7 @@ impl TryFrom<u8> for MsgType {
             0x71 => Ok(Self::ExecResp),
             0x80 => Ok(Self::AudioFrame),
             0x81 => Ok(Self::AudioControl),
+            0x90 => Ok(Self::ChatMsg),
             other => Err(ProtocolError::UnknownMsgType(other)),
         }
     }
@@ -787,6 +789,17 @@ pub struct HelloPayload {
     pub token: String,
     #[serde(default)]
     pub supports_clip_push: bool,
+    #[serde(default)]
+    pub request_view_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessagePayload {
+    pub sender: String,
+    pub text: String,
+    #[serde(default)]
+    pub ts_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -800,6 +813,8 @@ pub struct HelloAckPayload {
     pub input_backend: String,
     #[serde(default)]
     pub exec_enabled: bool,
+    #[serde(default)]
+    pub view_only: bool,
     #[serde(default)]
     pub codec_probe: serde_json::Value,
     #[serde(default)]

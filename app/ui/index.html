@@ -254,6 +254,22 @@
     display: none; align-items: center; justify-content: center;
   }
   .viewer-stage.dragover .viewer-drop-hint { display: flex; }
+  .viewer-chat-drawer {
+    position: absolute; bottom: 16px; right: 18px; width: 320px; z-index: 48;
+    background: rgba(15, 23, 42, 0.96); border: 1px solid rgba(148, 163, 184, 0.28);
+    border-radius: 12px; box-shadow: 0 14px 36px rgba(0,0,0,.55);
+    display: none; flex-direction: column; overflow: hidden; color: #e2e8f0;
+  }
+  .chat-log {
+    max-height: 190px; min-height: 90px; overflow-y: auto; padding: 10px 12px;
+    font-size: 12.5px; line-height: 1.5; display: flex; flex-direction: column; gap: 6px;
+  }
+  .chat-msg {
+    padding: 6px 9px; border-radius: 8px; background: rgba(255,255,255,.07); word-break: break-word;
+  }
+  .chat-msg.me {
+    background: rgba(22, 119, 255, 0.28); align-self: flex-end;
+  }
 
   /* Remote Viewer Cinema Stage */
   .viewer-bar {
@@ -432,6 +448,15 @@
         <button id="btnKickViewers" class="btn xs danger">一键断开远控</button>
       </div>
 
+      <div id="hostChatWrap" style="display:none;margin-bottom:14px;padding:12px;border-radius:10px;background:#f8fafc;border:1px solid var(--border)">
+        <div style="font-size:12.5px;font-weight:600;margin-bottom:6px;color:var(--text)">💬 远控会话实时加密消息</div>
+        <div id="hostChatHistory" style="max-height:110px;overflow-y:auto;font-size:12.5px;line-height:1.5;margin-bottom:8px;color:var(--text-2)"></div>
+        <div style="display:flex;gap:8px">
+          <input id="hostChatInput" class="input" style="height:34px;font-size:12.5px" placeholder="输入回复内容回车发送给远控端..." />
+          <button id="btnHostSendChat" type="button" class="btn xs" style="height:34px;flex-shrink:0">发送回复</button>
+        </div>
+      </div>
+
       <div class="card-header">
         <div class="card-title">
           允许控制本设备
@@ -504,6 +529,10 @@
             <input type="checkbox" id="connSavePwd" checked style="width:14px;height:14px" />
             <span>连接成功后保存至「最近连接设备簿」（含访问密码）</span>
           </label>
+          <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:var(--text-2)">
+            <input type="checkbox" id="connViewOnly" style="width:14px;height:14px" />
+            <span>👁 仅观看模式连接（只看画面防误触）</span>
+          </label>
           <button id="btnScanLan" type="button" class="btn xs ghost">📡 扫描局域网设备</button>
         </div>
         <div id="relayQuickBar" style="display:none;align-items:center;gap:10px">
@@ -535,6 +564,7 @@
     <div id="fsHoverTab" class="fs-hover-tab">⌄ 移至此处展开控制栏</div>
     <div id="viewerBar" class="viewer-bar">
       <span id="e2eeBadge" class="pill-dark" style="display:none;color:#6ee7b7;background:rgba(16,185,129,.18)">🔒 E2EE</span>
+      <span id="viewOnlyBadge" class="pill-dark" style="display:none;color:#fde68a;background:rgba(245,158,11,.22)">👁 只读观看</span>
       <span id="routeBadge" class="pill-dark" style="display:none;color:#86efac"></span>
       <span id="hud" class="pill-dark">未连接</span>
 
@@ -552,7 +582,9 @@
       <button id="btnAudioToggle" type="button" class="pill-btn" title="实时收听远端桌面系统声音 (IMA-ADPCM 低延迟加密回传)">🔇 声音: 关</button>
       <button id="btnPrivacyToggle" type="button" class="pill-btn" title="开启远端物理显示器防窥隐私屏遮罩（断开远控自动恢复显示）">🕶 隐私屏: 关</button>
       <button id="btnAutoLock" type="button" class="pill-btn" title="点击断开连接时自动锁定远端操作系统屏幕">🔒 断开锁屏: 关</button>
+      <button id="btnTakeShot" type="button" class="pill-btn" title="抓取远端原画无损 PNG 截图保存至本机并复制到剪贴板">📷 截屏</button>
       <button id="btnRecordSession" type="button" class="pill-btn" title="将当前远控画面与系统声音实时录制成 WebM 视频保存至本机">⏺ 录制</button>
+      <button id="btnChatToggle" type="button" class="pill-btn" title="打开端到端加密双端实时聊天浮窗">💬 聊天</button>
       <button id="btnKeyMap" class="pill-btn" title="跨系统自动将 Ctrl+C/V/A/Z/S 映射为 macOS Command 键并自动同步系统剪贴板">⌘ Ctrl↔Cmd: 关</button>
       <button id="btnScrollDir" class="pill-btn" title="切换滚轮/触控板滚动方向（适配 Windows ↔ macOS 自然滚动习惯）">⇅ 滚轮正向</button>
 
@@ -578,6 +610,19 @@
       <div id="viewerTransferPill" class="viewer-transfer-pill">
         <span id="viewerTransferText">准备传输...</span>
         <button id="viewerCancelTransferBtn" type="button" class="btn xs danger" style="display:none">✕ 取消</button>
+      </div>
+      <div id="viewerChatDrawer" class="viewer-chat-drawer">
+        <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 12px;border-bottom:1px solid rgba(255,255,255,.1);font-size:12px;font-weight:600">
+          <span>💬 E2EE 实时协作消息</span>
+          <button id="viewerChatClose" type="button" style="border:none;background:transparent;color:#94a3b8;cursor:pointer;font-size:13px">✕</button>
+        </div>
+        <div id="viewerChatHistory" class="chat-log">
+          <div style="color:#64748b;font-size:11.5px">可与被控主机实时收发加密文字消息...</div>
+        </div>
+        <div style="display:flex;gap:6px;padding:8px;border-top:1px solid rgba(255,255,255,.1)">
+          <input id="viewerChatInput" placeholder="输入消息回车发送..." style="flex:1;height:30px;border-radius:7px;border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.08);color:#fff;padding:0 8px;font-size:12px;outline:none" />
+          <button id="btnViewerSendChat" type="button" class="btn xs">发送</button>
+        </div>
       </div>
       <div id="reconnBanner" class="reconn-banner">
         <span id="reconnText">🔄 连接中断，正在自动重连...</span>
@@ -726,24 +771,42 @@
       <div class="card-header">
         <div class="card-title">网络、无人值守与被控安全参数</div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button id="btnRunDiag" type="button" class="btn xs ghost">🩺 网络与权限诊断</button>
+          <button id="btnCheckUpdate" type="button" class="btn xs ghost">🔄 检查版本更新</button>
           <button id="btnApplyHostSettings" type="button" class="btn xs">↻ 保存并热重载被控</button>
           <button id="btnRotateSecret" class="btn xs ghost" title="仅在更换新设备代码且需重新生成本机归属证明时使用">重置防抢注密钥</button>
+        </div>
+      </div>
+      <div id="diagResultBox" style="display:none;margin-bottom:14px;padding:11px 14px;border-radius:10px;background:#f0f7ff;border:1px solid #bae0ff;font-size:12.5px;line-height:1.6;color:var(--text)">
+        <div id="diagResultText"></div>
+        <div style="margin-top:6px;display:flex;gap:8px">
+          <button id="btnOpenReleasePage" type="button" class="btn xs" style="display:none">⬇ 前往 GitHub Releases 下载安装包</button>
         </div>
       </div>
       <div class="two-col">
         <div class="field"><label>本机监听地址 (0.0.0.0 允许同局域网 P2P 自动直连)</label><input id="hostBind" class="input" value="0.0.0.0:19800" /></div>
         <div class="field"><label>本机设备代码 (首次注册后自动绑定本机防抢注密钥)</label><input id="hostDevId" class="input" value="888100200" /></div>
         <div class="field"><label>中继服务器地址 (可选，留空仅直连)</label><input id="hostRelay" class="input" value="38.34.13.214:19901" placeholder="例如 38.34.13.214:19901" /></div>
-        <div class="field"><label>固定无人值守密码（可选，设置后与临时密码同时生效）</label><input id="hostPermPwd" class="input" type="password" value="" placeholder="留空则仅允许首页临时密码连接" /></div>
+        <div class="field"><label>固定无人值守密码（可选，拥有完整控制权限）</label><input id="hostPermPwd" class="input" type="password" value="" placeholder="留空则仅允许首页临时密码连接" /></div>
       </div>
-      <div class="field" style="margin-top:12px">
-        <label>本机被控共享文件根目录（绝对路径，留空默认持久化至 Downloads/CopyToDesk-Shared）</label>
-        <div style="display:flex;gap:8px">
-          <input id="hostFileRoot" class="input" value="" placeholder="留空默认使用 Downloads/CopyToDesk-Shared" />
-          <button id="btnOpenSharedRoot" type="button" class="btn sm ghost" style="height:42px;flex-shrink:0">📂 打开本机共享目录</button>
+      <div class="two-col" style="margin-top:12px">
+        <div class="field">
+          <label>只读演示密码（可选，凭此密码连入仅可看画面与听声音，严禁键鼠与改删文件）</label>
+          <input id="hostViewOnlyPwd" class="input" type="password" value="" placeholder="留空则不开启只读演示专用密码" />
+        </div>
+        <div class="field">
+          <label>本机被控共享文件根目录（绝对路径，留空默认 Downloads/CopyToDesk-Shared）</label>
+          <div style="display:flex;gap:8px">
+            <input id="hostFileRoot" class="input" value="" placeholder="留空默认使用 Downloads/CopyToDesk-Shared" />
+            <button id="btnOpenSharedRoot" type="button" class="btn sm ghost" style="height:42px;flex-shrink:0">📂 打开目录</button>
+          </div>
         </div>
       </div>
       <div style="display:flex;gap:20px;flex-wrap:wrap;margin-top:14px">
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
+          <input type="checkbox" id="hostRequireE2ee" checked style="width:16px;height:16px" />
+          <span>强制仅允许 E2EE 端到端加密连接（拒绝未加密明文降级握手）</span>
+        </label>
         <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
           <input type="checkbox" id="hostOsAutoStart" style="width:16px;height:16px" />
           <span>系统开机登录时自动后台静默启动进托盘（免管理员，7×24 无人值守推荐）</span>

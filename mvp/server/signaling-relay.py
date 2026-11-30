@@ -23,12 +23,41 @@ import secrets
 import socket
 import struct
 import sys
+import time
+from collections import deque
 
 MAGIC = 0x31445443  # "CTD1" LE
 
 hosts = {}            # device_id -> dict(deviceId, name, writer, registeredAt, remoteAddr)
 pending_sessions = {} # session_id -> dict(reader, writer, device_id, fut)
-stats = {"totalTunnels": 0, "totalBytesRelayed": 0, "hijackBlocks": 0}
+stats = {"totalTunnels": 0, "totalBytesRelayed": 0, "hijackBlocks": 0, "rateLimitBlocks": 0}
+ip_windows = {}       # ip -> deque of monotonic timestamps
+RATE_LIMIT_WINDOW_SEC = 10.0
+RATE_LIMIT_MAX_REQS = 50
+
+
+def allow_peer_ip(peer) -> bool:
+    if not peer:
+        return True
+    ip = str(peer[0])
+    if ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+        return True
+    now = time.monotonic()
+    q = ip_windows.get(ip)
+    if q is None:
+        if len(ip_windows) > 4096:
+            stale = [k for k, v in ip_windows.items() if not v or (now - v[-1]) > RATE_LIMIT_WINDOW_SEC]
+            for k in stale:
+                ip_windows.pop(k, None)
+        q = deque()
+        ip_windows[ip] = q
+    while q and (now - q[0]) > RATE_LIMIT_WINDOW_SEC:
+        q.popleft()
+    if len(q) >= RATE_LIMIT_MAX_REQS:
+        stats["rateLimitBlocks"] += 1
+        return False
+    q.append(now)
+    return True
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 UI_DIR = os.path.join(BASE_DIR, "ui")
 OWNERS_FILE = os.path.join(BASE_DIR, "device_owners.json")
@@ -107,6 +136,11 @@ async def bridge(r1, w1, r2, w2):
 async def handle_relay_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
     set_nodelay(writer)
     try:
+        if not allow_peer_ip(writer.get_extra_info("peername")):
+            writer.write(b"ERR RATE_LIMITED\n")
+            await writer.drain()
+            writer.close()
+            return
         raw_line = await asyncio.wait_for(reader.readline(), timeout=8.0)
         if not raw_line:
             writer.close()
@@ -208,6 +242,12 @@ async def handle_relay_client(reader: asyncio.StreamReader, writer: asyncio.Stre
                     writer.close()
                 except Exception:
                     pass
+            return
+
+        if cmd == "PING":
+            writer.write(b"PONG\n")
+            await writer.drain()
+            writer.close()
             return
 
         if cmd == "CONNECT" and len(parts) >= 2:
@@ -332,6 +372,11 @@ def http_response(status_line, content_type, body: bytes, extra_headers=None):
 
 async def handle_http(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, relay_port: int):
     try:
+        if not allow_peer_ip(writer.get_extra_info("peername")):
+            writer.write(http_response("429 Too Many Requests", "application/json", b'{"ok":false,"error":"rate_limited"}'))
+            await writer.drain()
+            writer.close()
+            return
         req_line = await asyncio.wait_for(reader.readline(), timeout=5.0)
         if not req_line:
             writer.close()
@@ -382,7 +427,7 @@ async def handle_http(reader: asyncio.StreamReader, writer: asyncio.StreamWriter
                 ]
                 writer.write(http_response("200 OK", "application/json", json.dumps({"devices": devs, "privacyProtected": False}).encode("utf-8")))
         elif method == "GET" and path == "/api/health":
-            out = {"status": "ok", "version": "0.6.0", "privacyProtected": not ALLOW_PUBLIC_LIST, "onlineHosts": len(hosts), "ownedDevices": len(device_owners), **stats}
+            out = {"status": "ok", "version": "1.0.0", "privacyProtected": not ALLOW_PUBLIC_LIST, "onlineHosts": len(hosts), "ownedDevices": len(device_owners), **stats}
             writer.write(http_response("200 OK", "application/json", json.dumps(out).encode("utf-8")))
         elif method == "POST" and path == "/api/screenshot":
             b = json.loads(body_raw.decode("utf-8"))
@@ -493,8 +538,8 @@ async def main():
 
     relay_srv = await asyncio.start_server(handle_relay_client, args.bind, args.relay_port)
     http_srv = await asyncio.start_server(lambda r, w: handle_http(r, w, args.relay_port), args.bind, args.http_port)
-    print(f"[SignalingRelay-Py v0.6.0] TCP Relay listening on {args.bind}:{args.relay_port} (privacy={not ALLOW_PUBLIC_LIST})", flush=True)
-    print(f"[SignalingRelay-Py v0.6.0] HTTP Web Viewer listening on http://{args.bind}:{args.http_port}", flush=True)
+    print(f"[SignalingRelay-Py v1.0.0] TCP Relay listening on {args.bind}:{args.relay_port} (privacy={not ALLOW_PUBLIC_LIST})", flush=True)
+    print(f"[SignalingRelay-Py v1.0.0] HTTP Web Viewer listening on http://{args.bind}:{args.http_port}", flush=True)
     async with relay_srv, http_srv:
         await asyncio.gather(relay_srv.serve_forever(), http_srv.serve_forever())
 
