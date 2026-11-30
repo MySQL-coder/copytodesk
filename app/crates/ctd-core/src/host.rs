@@ -14,7 +14,7 @@ use crate::discovery::{spawn_lan_responder, DISCOVERY_UDP_PORT};
 use crate::input::{create_injector, InputInjector};
 use crate::power::{set_thread_prevent_sleep, SleepInhibitor};
 use ctd_protocol::{
-    read_frame, read_frame_opt_cipher, write_frame, write_frame_opt_cipher, ChannelId,
+    frame_flags, read_frame, read_frame_opt_cipher, write_frame, write_frame_opt_cipher, ChannelId,
     ChatMessagePayload, CursorStatePacket, DownloadChunkReq, FileActionPayload, HelloAckPayload,
     HelloPayload, KeyEventPacket, MonitorInfo, MonitorSelectAckPayload, MouseEventPacket, MsgType,
     PrivacyAckPayload, SendCipher, ServerE2eeHandshake, UploadChunkMeta, FILE_CHUNK_SIZE,
@@ -22,11 +22,11 @@ use ctd_protocol::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, UdpSocket};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{
-    AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU8, AtomicUsize, Ordering,
+    AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
 };
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -327,6 +327,8 @@ struct SharedState {
     privacy_cb: std::sync::RwLock<Option<PrivacyCallback>>,
     chat_cb: std::sync::RwLock<Option<ChatCallback>>,
     force_keyframe: AtomicBool,
+    last_lag_kf_ms: AtomicU64,
+    has_captured_frame: AtomicBool,
     stream_max_w: AtomicU32,
     stream_quality: AtomicU8,
     running: Arc<AtomicBool>,
@@ -485,6 +487,8 @@ impl HostHandle {
             privacy_cb: std::sync::RwLock::new(None),
             chat_cb: std::sync::RwLock::new(None),
             force_keyframe: AtomicBool::new(true),
+            last_lag_kf_ms: AtomicU64::new(0),
+            has_captured_frame: AtomicBool::new(false),
             running: running.clone(),
             cap_thread: std::sync::OnceLock::new(),
             audio_thread: std::sync::OnceLock::new(),
@@ -534,6 +538,7 @@ impl HostHandle {
             let mut raw_buf = vec![0u8; (cur_w * cur_h * 4) as usize];
             let mut scaled_buf: Vec<u8> = Vec::new();
             let mut last_cursor: Option<CursorStatePacket> = None;
+            let mut was_active = false;
 
             while cap_state.running.load(Ordering::Relaxed) {
                 let t0 = std::time::Instant::now();
@@ -563,14 +568,27 @@ impl HostHandle {
 
                 let has_subscribers = cap_state.frame_tx.receiver_count() > 0;
 
+                // v1.0.2 P1: True on-demand idle sleep — zero OS screen capture or RGBA copies when 0 viewers are connected.
+                // Any connecting viewer, monitor switch, or stop() calls wake_capturer() (Thread::unpark) for <1ms wakeup.
+                if !has_subscribers {
+                    if was_active {
+                        was_active = false;
+                        last_cursor = None;
+                        cap_state.force_keyframe.store(true, Ordering::Release);
+                    }
+                    if cap_state.running.load(Ordering::Relaxed) {
+                        std::thread::park_timeout(Duration::from_secs(2));
+                    }
+                    continue;
+                }
+                was_active = true;
+
                 // Sample native OS cursor position & shape (only broadcast 6-byte delta when changed)
-                if has_subscribers {
-                    let active_mon_info = capturer.active_monitor_info();
-                    if let Some(cur_pkt) = cursor::sample_cursor(&active_mon_info) {
-                        if last_cursor != Some(cur_pkt) {
-                            last_cursor = Some(cur_pkt);
-                            let _ = cap_state.cursor_tx.send(cur_pkt.serialize());
-                        }
+                let active_mon_info = capturer.active_monitor_info();
+                if let Some(cur_pkt) = cursor::sample_cursor(&active_mon_info) {
+                    if last_cursor != Some(cur_pkt) {
+                        last_cursor = Some(cur_pkt);
+                        let _ = cap_state.cursor_tx.send(cur_pkt.serialize());
                     }
                 }
 
@@ -581,51 +599,45 @@ impl HostHandle {
                         } else {
                             guard.clone_from(&raw_buf);
                         }
+                        cap_state.has_captured_frame.store(true, Ordering::Release);
                     }
-                    if has_subscribers {
-                        let max_w = cap_state.stream_max_w.load(Ordering::Relaxed);
-                        let q = cap_state.stream_quality.load(Ordering::Relaxed);
-                        let (sw, sh) = if max_w > 0 && cur_w > max_w {
-                            let nh = ((cur_h as u64 * max_w as u64) / cur_w as u64).max(1) as u32;
-                            (max_w, nh)
-                        } else {
-                            (cur_w, cur_h)
-                        };
+                    let max_w = cap_state.stream_max_w.load(Ordering::Relaxed);
+                    let q = cap_state.stream_quality.load(Ordering::Relaxed);
+                    let (sw, sh) = if max_w > 0 && cur_w > max_w {
+                        let nh = ((cur_h as u64 * max_w as u64) / cur_w as u64).max(1) as u32;
+                        (max_w, nh)
+                    } else {
+                        (cur_w, cur_h)
+                    };
 
-                        let mut force_kf = cap_state.force_keyframe.swap(false, Ordering::AcqRel);
-                        if sw != cur_sw || sh != cur_sh || q != cur_q {
-                            cur_sw = sw;
-                            cur_sh = sh;
-                            cur_q = q;
-                            encoder = CompoundTileEncoder::new(sw, sh, 128, q, 3);
-                            force_kf = true;
-                        }
+                    let mut force_kf = cap_state.force_keyframe.swap(false, Ordering::AcqRel);
+                    if sw != cur_sw || sh != cur_sh || q != cur_q {
+                        cur_sw = sw;
+                        cur_sh = sh;
+                        cur_q = q;
+                        encoder = CompoundTileEncoder::new(sw, sh, 128, q, 3);
+                        force_kf = true;
+                    }
 
-                        let encode_slice: &[u8] = if sw == cur_w && sh == cur_h {
-                            &raw_buf
-                        } else {
-                            downsample_rgba_crisp(&raw_buf, cur_w, cur_h, sw, sh, &mut scaled_buf);
-                            &scaled_buf
-                        };
+                    let encode_slice: &[u8] = if sw == cur_w && sh == cur_h {
+                        &raw_buf
+                    } else {
+                        downsample_rgba_crisp(&raw_buf, cur_w, cur_h, sw, sh, &mut scaled_buf);
+                        &scaled_buf
+                    };
 
-                        if encode_slice.len() == (sw * sh * 4) as usize {
-                            let (pkt, flags) =
-                                encoder.encode_rgba(encode_slice, now_us(), force_kf);
-                            if !pkt.tiles.is_empty() {
-                                let _ = cap_state.frame_tx.send((flags, pkt.serialize()));
-                            }
+                    if encode_slice.len() == (sw * sh * 4) as usize {
+                        let (pkt, flags) =
+                            encoder.encode_rgba(encode_slice, now_us(), force_kf);
+                        if !pkt.tiles.is_empty() {
+                            let _ = cap_state.frame_tx.send((flags, pkt.serialize()));
                         }
                     }
                 }
 
-                let target_wait = if has_subscribers {
-                    interval
-                } else {
-                    Duration::from_millis(250)
-                };
                 let elapsed = t0.elapsed();
-                if elapsed < target_wait && cap_state.running.load(Ordering::Relaxed) {
-                    std::thread::park_timeout(target_wait - elapsed);
+                if elapsed < interval && cap_state.running.load(Ordering::Relaxed) {
+                    std::thread::park_timeout(interval - elapsed);
                 }
             }
             if keep_awake {
@@ -1091,13 +1103,26 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream, source: Strin
     let wr_push = wr.clone();
     let st_push = state.clone();
     let push_task = tokio::spawn(async move {
+        const VIDEO_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+        const LAG_KF_COOLDOWN_MS: u64 = 1500;
         loop {
             tokio::select! {
+                biased;
                 _ = st_push.stop_notify.notified() => break,
                 _ = st_push.kick_notify.notified() => break,
                 chat_res = rx_chat.recv() => {
                     if let Ok(chat_bytes) = chat_res {
                         if send_locked(&wr_push, MsgType::ChatMsg, ChannelId::Control, 0, &chat_bytes).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                cur_res = rx_cur.recv() => {
+                    if let Ok(mut cur_bytes) = cur_res {
+                        while let Ok(newer) = rx_cur.try_recv() {
+                            cur_bytes = newer;
+                        }
+                        if send_locked(&wr_push, MsgType::CursorState, ChannelId::Cursor, 0, &cur_bytes).await.is_err() {
                             break;
                         }
                     }
@@ -1123,22 +1148,55 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream, source: Strin
                         }
                     }
                 }
-                cur_res = rx_cur.recv() => {
-                    if let Ok(cur_bytes) = cur_res {
-                        if send_locked(&wr_push, MsgType::CursorState, ChannelId::Cursor, 0, &cur_bytes).await.is_err() {
-                            break;
-                        }
-                    }
-                }
                 recv_res = rx_vid.recv() => {
                     match recv_res {
                         Ok((flags, data)) => {
-                            if send_locked(&wr_push, MsgType::VideoTileFrame, ChannelId::Video, flags, &data).await.is_err() {
+                            // Slow-viewer isolation: collect any already-queued frames (max 3);
+                            // if a newer keyframe is buffered, discard stale pre-keyframe frames
+                            // while preserving lossless delta order after the latest keyframe.
+                            let mut batch = Vec::with_capacity(4);
+                            batch.push((flags, data));
+                            while let Ok(next) = rx_vid.try_recv() {
+                                batch.push(next);
+                            }
+                            let start_idx = batch
+                                .iter()
+                                .rposition(|(f, _)| *f & frame_flags::KEY_FRAME != 0)
+                                .unwrap_or(0);
+                            let mut write_failed = false;
+                            for (f, d) in batch.into_iter().skip(start_idx) {
+                                let send_res = tokio::time::timeout(
+                                    VIDEO_WRITE_TIMEOUT,
+                                    send_locked(
+                                        &wr_push,
+                                        MsgType::VideoTileFrame,
+                                        ChannelId::Video,
+                                        f,
+                                        &d,
+                                    ),
+                                )
+                                .await;
+                                if !matches!(send_res, Ok(Ok(()))) {
+                                    write_failed = true;
+                                    break;
+                                }
+                            }
+                            if write_failed {
                                 break;
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
-                            st_push.force_keyframe.store(true, Ordering::Release);
+                            // Throttle lag-induced global keyframes so one slow viewer cannot keyframe-storm fast viewers.
+                            let now_ms = now_us() / 1000;
+                            let prev = st_push.last_lag_kf_ms.load(Ordering::Relaxed);
+                            if now_ms.saturating_sub(prev) >= LAG_KF_COOLDOWN_MS
+                                && st_push
+                                    .last_lag_kf_ms
+                                    .compare_exchange(prev, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+                                    .is_ok()
+                            {
+                                st_push.force_keyframe.store(true, Ordering::Release);
+                            }
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
@@ -1146,6 +1204,8 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream, source: Strin
             }
         }
     });
+
+    let active_uploads: ActiveUploads = Arc::new(std::sync::Mutex::new(HashMap::new()));
 
     loop {
         let frame_res = tokio::select! {
@@ -1243,6 +1303,15 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream, source: Strin
                 let max_w = u16::from_le_bytes([payload[0], payload[1]]) as u32;
                 let quality = payload[2];
                 let as_png = payload[3] == 1;
+                if !state.has_captured_frame.load(Ordering::Acquire) {
+                    state.wake_capturer();
+                    for _ in 0..20 {
+                        if state.has_captured_frame.load(Ordering::Acquire) {
+                            break;
+                        }
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                }
                 let rgba = state.latest_rgba.read().await.clone();
                 let w = state.width.load(Ordering::Relaxed);
                 let h = state.height.load(Ordering::Relaxed);
@@ -1363,11 +1432,14 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream, source: Strin
                         .to_string()
                 } else {
                     let root = state.cfg.file_root.clone();
-                    tokio::task::spawn_blocking(move || handle_file_upload_chunk(&root, &payload))
-                        .await
-                        .unwrap_or_else(|e| {
-                            serde_json::json!({ "ok": false, "error": e.to_string() }).to_string()
-                        })
+                    let uploads = active_uploads.clone();
+                    tokio::task::spawn_blocking(move || {
+                        handle_file_upload_chunk(&root, &payload, &uploads)
+                    })
+                    .await
+                    .unwrap_or_else(|e| {
+                        serde_json::json!({ "ok": false, "error": e.to_string() }).to_string()
+                    })
                 };
                 let _ = send_locked(
                     &wr,
@@ -1402,8 +1474,9 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream, source: Strin
             }
             MsgType::FileActionReq => {
                 let root = state.cfg.file_root.clone();
+                let uploads = active_uploads.clone();
                 let resp = tokio::task::spawn_blocking(move || {
-                    handle_file_action(&root, &payload, is_view_only)
+                    handle_file_action(&root, &payload, is_view_only, &uploads)
                 })
                 .await
                 .unwrap_or_else(|e| {
@@ -1506,6 +1579,7 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream, source: Strin
     }
 
     push_task.abort();
+    cleanup_active_uploads(&active_uploads);
     if session_audio.swap(false, Ordering::AcqRel) {
         let _ = state
             .audio_listeners
@@ -1618,7 +1692,32 @@ fn handle_file_upload(root: &Path, payload: &[u8]) -> String {
     }
 }
 
-fn handle_file_upload_chunk(root: &Path, payload: &[u8]) -> String {
+struct ActiveUpload {
+    part_path: PathBuf,
+    writer: BufWriter<std::fs::File>,
+    hasher: Sha256,
+    next_offset: u64,
+}
+
+type ActiveUploads = Arc<std::sync::Mutex<HashMap<String, ActiveUpload>>>;
+
+fn cleanup_active_uploads(uploads: &ActiveUploads) {
+    if let Ok(mut map) = uploads.lock() {
+        for (_, active) in map.drain() {
+            let part_path = active.part_path;
+            drop(active.writer);
+            let _ = std::fs::remove_file(&part_path);
+        }
+    }
+}
+
+fn drop_active_upload_by_part(uploads: &ActiveUploads, part_path: &Path) {
+    if let Ok(mut map) = uploads.lock() {
+        map.retain(|_, v| v.part_path != part_path);
+    }
+}
+
+fn handle_file_upload_chunk(root: &Path, payload: &[u8], uploads: &ActiveUploads) -> String {
     if payload.len() < 2 {
         return serde_json::json!({ "ok": false, "error": "Short chunk packet" }).to_string();
     }
@@ -1644,61 +1743,152 @@ fn handle_file_upload_chunk(root: &Path, payload: &[u8]) -> String {
 
     let part_path = PathBuf::from(format!("{}.ctdpart", target.to_string_lossy()));
     let chunk = &payload[2 + meta_len..];
-
-    let file_res = if meta.offset == 0 {
-        std::fs::File::create(&part_path)
+    let upload_key = if meta.upload_id.is_empty() {
+        meta.path.clone()
     } else {
-        std::fs::OpenOptions::new().write(true).open(&part_path)
+        meta.upload_id.clone()
     };
-    let mut f = match file_res {
-        Ok(f) => f,
-        Err(e) => return serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
-    };
-    if meta.offset > 0 {
-        if let Err(e) = f.seek(SeekFrom::Start(meta.offset)) {
-            return serde_json::json!({ "ok": false, "error": e.to_string() }).to_string();
-        }
-    }
-    if !chunk.is_empty() {
-        if let Err(e) = f.write_all(chunk) {
-            return serde_json::json!({ "ok": false, "error": e.to_string() }).to_string();
-        }
-    }
-    let _ = f.flush();
-    drop(f);
 
-    let written = meta.offset + chunk.len() as u64;
-    if !meta.eof {
-        return serde_json::json!({
-            "ok": true,
-            "done": false,
-            "written": written
-        })
-        .to_string();
-    }
-
-    let Ok(mut rf) = std::fs::File::open(&part_path) else {
-        return serde_json::json!({ "ok": false, "error": "Failed to reopen part file" }).to_string();
-    };
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut total_bytes = 0u64;
-    loop {
-        match rf.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                hasher.update(&buf[..n]);
-                total_bytes += n as u64;
+    // Fast path (v1.0.2 P1): keep an open BufWriter<File> + incremental Sha256 per active upload
+    // so sequential chunks avoid per-chunk open/flush/close and full-file disk re-hash at EOF.
+    let mut fast_result: Option<Result<(u64, Option<String>), String>> = None;
+    if let Ok(mut map) = uploads.lock() {
+        if meta.offset == 0 {
+            if let Some(prev) = map.remove(&upload_key) {
+                drop(prev.writer);
             }
-            Err(e) => {
-                let _ = std::fs::remove_file(&part_path);
-                return serde_json::json!({ "ok": false, "error": e.to_string() }).to_string();
+            match std::fs::File::create(&part_path) {
+                Ok(f) => {
+                    map.insert(
+                        upload_key.clone(),
+                        ActiveUpload {
+                            part_path: part_path.clone(),
+                            writer: BufWriter::with_capacity(256 * 1024, f),
+                            hasher: Sha256::new(),
+                            next_offset: 0,
+                        },
+                    );
+                }
+                Err(e) => {
+                    return serde_json::json!({ "ok": false, "error": e.to_string() }).to_string();
+                }
             }
         }
-    }
-    drop(rf);
 
-    let actual_sha = hex::encode(hasher.finalize());
+        let is_seq = map
+            .get(&upload_key)
+            .map(|a| a.part_path == part_path && a.next_offset == meta.offset)
+            .unwrap_or(false);
+
+        if is_seq {
+            if let Some(active) = map.get_mut(&upload_key) {
+                if !chunk.is_empty() {
+                    if let Err(e) = active.writer.write_all(chunk) {
+                        let p = active.part_path.clone();
+                        map.remove(&upload_key);
+                        let _ = std::fs::remove_file(&p);
+                        return serde_json::json!({ "ok": false, "error": e.to_string() })
+                            .to_string();
+                    }
+                    active.hasher.update(chunk);
+                    active.next_offset += chunk.len() as u64;
+                }
+                let written = active.next_offset;
+                if meta.eof {
+                    if let Some(mut finished) = map.remove(&upload_key) {
+                        if let Err(e) = finished.writer.flush() {
+                            drop(finished.writer);
+                            let _ = std::fs::remove_file(&finished.part_path);
+                            return serde_json::json!({ "ok": false, "error": e.to_string() })
+                                .to_string();
+                        }
+                        drop(finished.writer);
+                        let sha = hex::encode(finished.hasher.finalize());
+                        fast_result = Some(Ok((written, Some(sha))));
+                    }
+                } else {
+                    fast_result = Some(Ok((written, None)));
+                }
+            }
+        } else if let Some(mut stale) = map.remove(&upload_key) {
+            let _ = stale.writer.flush();
+            drop(stale.writer);
+        }
+    }
+
+    let (total_bytes, actual_sha) = match fast_result {
+        Some(Ok((written, None))) => {
+            return serde_json::json!({
+                "ok": true,
+                "done": false,
+                "written": written
+            })
+            .to_string();
+        }
+        Some(Ok((written, Some(sha)))) => (written, sha),
+        Some(Err(e)) => return serde_json::json!({ "ok": false, "error": e }).to_string(),
+        None => {
+            // Fallback path for non-sequential offsets (backward-compatible)
+            let file_res = if meta.offset == 0 {
+                std::fs::File::create(&part_path)
+            } else {
+                std::fs::OpenOptions::new().write(true).open(&part_path)
+            };
+            let mut f = match file_res {
+                Ok(f) => f,
+                Err(e) => {
+                    return serde_json::json!({ "ok": false, "error": e.to_string() }).to_string();
+                }
+            };
+            if meta.offset > 0 {
+                if let Err(e) = f.seek(SeekFrom::Start(meta.offset)) {
+                    return serde_json::json!({ "ok": false, "error": e.to_string() }).to_string();
+                }
+            }
+            if !chunk.is_empty() {
+                if let Err(e) = f.write_all(chunk) {
+                    return serde_json::json!({ "ok": false, "error": e.to_string() }).to_string();
+                }
+            }
+            let _ = f.flush();
+            drop(f);
+
+            let written = meta.offset + chunk.len() as u64;
+            if !meta.eof {
+                return serde_json::json!({
+                    "ok": true,
+                    "done": false,
+                    "written": written
+                })
+                .to_string();
+            }
+
+            let Ok(mut rf) = std::fs::File::open(&part_path) else {
+                return serde_json::json!({ "ok": false, "error": "Failed to reopen part file" })
+                    .to_string();
+            };
+            let mut hasher = Sha256::new();
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut total_bytes = 0u64;
+            loop {
+                match rf.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        hasher.update(&buf[..n]);
+                        total_bytes += n as u64;
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&part_path);
+                        return serde_json::json!({ "ok": false, "error": e.to_string() })
+                            .to_string();
+                    }
+                }
+            }
+            drop(rf);
+            (total_bytes, hex::encode(hasher.finalize()))
+        }
+    };
+
     if let Some(expected) = &meta.expected_sha256 {
         if !expected.is_empty() && !expected.eq_ignore_ascii_case(&actual_sha) {
             let _ = std::fs::remove_file(&part_path);
@@ -1811,7 +2001,12 @@ fn handle_file_download_chunk(root: &Path, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-fn handle_file_action(root: &Path, payload: &[u8], is_view_only: bool) -> String {
+fn handle_file_action(
+    root: &Path,
+    payload: &[u8],
+    is_view_only: bool,
+    uploads: &ActiveUploads,
+) -> String {
     let Ok(act) = serde_json::from_slice::<FileActionPayload>(payload) else {
         return serde_json::json!({ "ok": false, "error": "Invalid file action JSON" }).to_string();
     };
@@ -1897,6 +2092,7 @@ fn handle_file_action(root: &Path, payload: &[u8], is_view_only: bool) -> String
         }
         "cancelUpload" => {
             let part_path = PathBuf::from(format!("{}.ctdpart", target.to_string_lossy()));
+            drop_active_upload_by_part(uploads, &part_path);
             let _ = std::fs::remove_file(&part_path);
             serde_json::json!({ "ok": true, "action": "cancelUpload" }).to_string()
         }

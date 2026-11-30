@@ -106,7 +106,8 @@ type RpcWaiters = Arc<Mutex<HashMap<u8, VecDeque<oneshot::Sender<Vec<u8>>>>>>;
 pub struct RemoteClient {
     tx: mpsc::UnboundedSender<(MsgType, ChannelId, Vec<u8>)>,
     waiters: RpcWaiters,
-    upload_hashers: Mutex<HashMap<String, Sha256>>,
+    upload_states: Mutex<HashMap<String, (u64, Sha256)>>,
+    upload_order_notify: Arc<Notify>,
     remote_w: AtomicU16,
     remote_h: AtomicU16,
     download_cancel: Arc<AtomicBool>,
@@ -414,7 +415,8 @@ impl RemoteClient {
         let client = Self {
             tx,
             waiters,
-            upload_hashers: Mutex::new(HashMap::new()),
+            upload_states: Mutex::new(HashMap::new()),
+            upload_order_notify: Arc::new(Notify::new()),
             remote_w: AtomicU16::new(init_w),
             remote_h: AtomicU16::new(init_h),
             download_cancel: Arc::new(AtomicBool::new(false)),
@@ -737,35 +739,7 @@ impl RemoteClient {
         Ok(String::from_utf8_lossy(&resp).to_string())
     }
 
-    pub async fn upload_bytes(&self, remote_path: &str, data: &[u8]) -> Result<String, String> {
-        let upload_id = format!("mem-{:08x}", rand::random::<u32>());
-        let total = data.len() as u64;
-        if data.is_empty() {
-            return self
-                .upload_chunk(&upload_id, remote_path, 0, 0, true, &[])
-                .await;
-        }
-        let mut offset = 0usize;
-        let mut last_resp = String::new();
-        while offset < data.len() {
-            let end = (offset + FILE_CHUNK_SIZE).min(data.len());
-            let eof = end >= data.len();
-            last_resp = self
-                .upload_chunk(
-                    &upload_id,
-                    remote_path,
-                    offset as u64,
-                    total,
-                    eof,
-                    &data[offset..end],
-                )
-                .await?;
-            offset = end;
-        }
-        Ok(last_resp)
-    }
-
-    pub async fn upload_chunk(
+    async fn enqueue_upload_chunk(
         &self,
         upload_id: &str,
         remote_path: &str,
@@ -773,20 +747,43 @@ impl RemoteClient {
         total_size: u64,
         eof: bool,
         chunk: &[u8],
-    ) -> Result<String, String> {
-        let expected_sha256 = {
-            let mut map = self.upload_hashers.lock().await;
-            if offset == 0 {
-                map.insert(upload_id.to_string(), Sha256::new());
+    ) -> Result<oneshot::Receiver<Vec<u8>>, String> {
+        let mut map = loop {
+            let guard = self.upload_states.lock().await;
+            let ready = if offset == 0 {
+                true
+            } else {
+                guard
+                    .get(upload_id)
+                    .map(|(expected, _)| *expected == offset)
+                    .unwrap_or(false)
+            };
+            if ready {
+                break guard;
             }
-            let hasher = map.entry(upload_id.to_string()).or_insert_with(Sha256::new);
+            let wait = self.upload_order_notify.notified();
+            drop(guard);
+            timeout(Duration::from_secs(15), wait)
+                .await
+                .map_err(|_| "Upload chunk ordering timeout".to_string())?;
+        };
+
+        if offset == 0 {
+            map.insert(upload_id.to_string(), (0, Sha256::new()));
+        }
+        let expected_sha256 = if let Some((next_off, hasher)) = map.get_mut(upload_id) {
             hasher.update(chunk);
+            *next_off = offset + chunk.len() as u64;
             if eof {
-                let finished = map.remove(upload_id).unwrap_or_else(Sha256::new);
+                let (_, finished) = map
+                    .remove(upload_id)
+                    .unwrap_or_else(|| (0, Sha256::new()));
                 Some(hex::encode(finished.finalize()))
             } else {
                 None
             }
+        } else {
+            None
         };
 
         let meta = UploadChunkMeta {
@@ -803,15 +800,25 @@ impl RemoteClient {
         payload.extend_from_slice(&meta_bytes);
         payload.extend_from_slice(chunk);
 
-        let resp = self
-            .request_rpc(
-                MsgType::FileUploadChunk,
-                MsgType::FileUploadChunkAck,
-                ChannelId::File,
-                payload,
-                20_000,
-            )
-            .await?;
+        let (otx, orx) = oneshot::channel();
+        {
+            let mut wmap = self.waiters.lock().await;
+            wmap.entry(MsgType::FileUploadChunkAck as u8)
+                .or_default()
+                .push_back(otx);
+        }
+        let send_res = self.send_fast(MsgType::FileUploadChunk, ChannelId::File, payload);
+        drop(map);
+        self.upload_order_notify.notify_waiters();
+        send_res?;
+        Ok(orx)
+    }
+
+    async fn await_upload_ack(orx: oneshot::Receiver<Vec<u8>>) -> Result<String, String> {
+        let resp = timeout(Duration::from_millis(30_000), orx)
+            .await
+            .map_err(|_| "RPC response timeout".to_string())?
+            .map_err(|_| "Connection closed".to_string())?;
         let resp_str = String::from_utf8_lossy(&resp).to_string();
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&resp_str) {
             if val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
@@ -823,6 +830,61 @@ impl RemoteClient {
             }
         }
         Ok(resp_str)
+    }
+
+    pub async fn upload_bytes(&self, remote_path: &str, data: &[u8]) -> Result<String, String> {
+        const UPLOAD_WINDOW: usize = 4;
+        let upload_id = format!("mem-{:08x}", rand::random::<u32>());
+        let total = data.len() as u64;
+        if data.is_empty() {
+            return self
+                .upload_chunk(&upload_id, remote_path, 0, 0, true, &[])
+                .await;
+        }
+        let mut offset = 0usize;
+        let mut in_flight: VecDeque<oneshot::Receiver<Vec<u8>>> =
+            VecDeque::with_capacity(UPLOAD_WINDOW);
+        let mut last_resp = String::new();
+        while offset < data.len() {
+            let end = (offset + FILE_CHUNK_SIZE).min(data.len());
+            let eof = end >= data.len();
+            let rx = self
+                .enqueue_upload_chunk(
+                    &upload_id,
+                    remote_path,
+                    offset as u64,
+                    total,
+                    eof,
+                    &data[offset..end],
+                )
+                .await?;
+            in_flight.push_back(rx);
+            offset = end;
+            if in_flight.len() >= UPLOAD_WINDOW {
+                if let Some(oldest) = in_flight.pop_front() {
+                    last_resp = Self::await_upload_ack(oldest).await?;
+                }
+            }
+        }
+        while let Some(rx) = in_flight.pop_front() {
+            last_resp = Self::await_upload_ack(rx).await?;
+        }
+        Ok(last_resp)
+    }
+
+    pub async fn upload_chunk(
+        &self,
+        upload_id: &str,
+        remote_path: &str,
+        offset: u64,
+        total_size: u64,
+        eof: bool,
+        chunk: &[u8],
+    ) -> Result<String, String> {
+        let rx = self
+            .enqueue_upload_chunk(upload_id, remote_path, offset, total_size, eof, chunk)
+            .await?;
+        Self::await_upload_ack(rx).await
     }
 
     pub async fn download_file_to_path<P>(

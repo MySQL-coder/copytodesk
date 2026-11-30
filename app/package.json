@@ -1,6 +1,6 @@
 {
   "name": "copytodesk-desktop",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "private": true,
   "description": "CopyToDesk Clean-Room Multi-Platform Remote Desktop (Tauri 2 + Rust)",
   "scripts": {

@@ -154,7 +154,7 @@ window.addEventListener('DOMContentLoaded', () => {
   let lockOnDisconnect = false;
   let sessionViewOnly = false;
   let unreadViewerChats = 0;
-  let currentAppVersion = '1.0.1';
+  let currentAppVersion = '1.0.2';
   let latestReleaseUrl = 'https://github.com/MySQL-coder/copytodesk/releases';
   let audioCtx = null;
   let audioRecordDest = null;
@@ -2632,11 +2632,25 @@ window.addEventListener('DOMContentLoaded', () => {
               chunkBase64: '',
             });
           } else {
+            // v1.0.2 P1: 4-chunk ordered sliding-window pipelined upload (4x WAN throughput)
+            const UPLOAD_WINDOW = 4;
+            const inFlight = [];
             let offset = 0;
+            let ackedBytes = 0;
+            const drainOne = async () => {
+              const slot = inFlight.shift();
+              if (!slot) return;
+              await slot.promise;
+              ackedBytes = Math.max(ackedBytes, slot.end);
+              const sec = Math.max(0.01, (performance.now() - t0) / 1000);
+              const speed = (ackedBytes / (1024 * 1024)) / sec;
+              showTransferProgress(`⬆ 正在上传 ${relName}`, ackedBytes, total, speed, true);
+            };
             while (offset < total) {
               if (uploadCancelRequested) {
+                await Promise.allSettled(inFlight.map((s) => s.promise));
                 await invoke('remote_file_action', { action: 'cancelUpload', remotePath, newName: null }).catch(() => {});
-                showTransferProgress(`✕ 已取消上传 ${relName}`, offset, total, 0, false);
+                showTransferProgress(`✕ 已取消上传 ${relName}`, ackedBytes, total, 0, false);
                 toast(`已取消上传 ${relName}`);
                 return;
               }
@@ -2644,7 +2658,7 @@ window.addEventListener('DOMContentLoaded', () => {
               const eof = end >= total;
               const ab = await file.slice(offset, end).arrayBuffer();
               const b64 = uint8ToBase64(new Uint8Array(ab));
-              await invoke('remote_upload_chunk', {
+              const promise = invoke('remote_upload_chunk', {
                 uploadId,
                 remotePath,
                 offset,
@@ -2652,10 +2666,14 @@ window.addEventListener('DOMContentLoaded', () => {
                 eof,
                 chunkBase64: b64,
               });
+              inFlight.push({ end, promise });
               offset = end;
-              const sec = Math.max(0.01, (performance.now() - t0) / 1000);
-              const speed = (offset / (1024 * 1024)) / sec;
-              showTransferProgress(`⬆ 正在上传 ${relName}`, offset, total, speed, true);
+              if (inFlight.length >= UPLOAD_WINDOW) {
+                await drainOne();
+              }
+            }
+            while (inFlight.length > 0) {
+              await drainOne();
             }
           }
           const sec = Math.max(0.01, (performance.now() - t0) / 1000);
