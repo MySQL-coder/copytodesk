@@ -8,20 +8,18 @@ Protocol-identical to `signaling-relay.mjs`:
                        -> ERR ALREADY_OWNED\n  (anti-hijack device ownership binding!)
                      <- INCOMING <sessionId>\n
                      PING\n -> PONG\n
-      Host Data:     ACCEPT <sessionId>\n  ->  OK TUNNEL\n  (transparent E2EE CTD1 pipe)
+      Host Data:     ACCEPT <sessionId>\n  ->  OK TUNNEL <viewerIp>\n  (transparent E2EE CTD1 pipe)
       Client/Viewer: LOOKUP <deviceId>\n   ->  OK LAN <ip1:port,...>\n
                      CONNECT <deviceId>\n  ->  OK TUNNEL\n  (transparent E2EE CTD1 pipe)
 """
 import argparse
 import asyncio
-import base64
 import datetime
 import hashlib
 import json
 import os
 import secrets
 import socket
-import struct
 import sys
 import time
 from collections import deque
@@ -284,7 +282,9 @@ async def handle_relay_client(reader: asyncio.StreamReader, writer: asyncio.Stre
                 writer.close()
                 return
             writer.write(b"OK TUNNEL\n")
-            host_w.write(b"OK TUNNEL\n")
+            peer = writer.get_extra_info("peername")
+            viewer_ip = str(peer[0]) if peer else "unknown"
+            host_w.write(f"OK TUNNEL {viewer_ip}\n".encode("utf-8"))
             await writer.drain()
             await host_w.drain()
             print(f"[Relay] Tunnel established: session={session_id} device={device_id}", flush=True)
@@ -312,49 +312,6 @@ async def handle_relay_client(reader: asyncio.StreamReader, writer: asyncio.Stre
             writer.close()
         except Exception:
             pass
-
-
-# ---- One-shot local CTD1 client for HTTP Web Viewer proxy ----
-async def ctd_send(writer, msg_type, ch, payload=b"", seq=1):
-    hdr = struct.pack("<IBBBBII", MAGIC, 1, msg_type, 0, ch, len(payload), seq)
-    writer.write(hdr + payload)
-    await writer.drain()
-
-
-async def ctd_read(reader):
-    hdr = await asyncio.wait_for(reader.readexactly(16), timeout=8.0)
-    magic, ver, mtype, flags, ch, plen, seq = struct.unpack("<IBBBBII", hdr)
-    if magic != MAGIC:
-        raise ValueError("Invalid CTD1 magic")
-    payload = await asyncio.wait_for(reader.readexactly(plen), timeout=8.0) if plen > 0 else b""
-    return mtype, payload
-
-
-async def open_local_tunnel(relay_port, device_id, token):
-    reader, writer = await asyncio.open_connection("127.0.0.1", relay_port)
-    set_nodelay(writer)
-    writer.write(f"CONNECT {device_id}\n".encode("utf-8"))
-    await writer.drain()
-    line = (await asyncio.wait_for(reader.readline(), timeout=6.0)).decode("utf-8", errors="replace").strip()
-    if not line.startswith("OK TUNNEL"):
-        writer.close()
-        raise RuntimeError(line)
-    hello = json.dumps({"clientName": "WebViewer-PyRelay", "token": token}).encode("utf-8")
-    await ctd_send(writer, 0x01, 0, hello, 1)
-    mtype, payload = await ctd_read(reader)
-    if mtype != 0x02:
-        writer.close()
-        raise RuntimeError("Handshake rejected")
-    ack = json.loads(payload.decode("utf-8"))
-    return reader, writer, ack
-
-
-async def wait_ctd_msg(reader, target_type):
-    for _ in range(64):
-        mtype, payload = await ctd_read(reader)
-        if mtype == target_type:
-            return payload
-    raise TimeoutError("Timed out waiting for CTD1 response")
 
 
 def http_response(status_line, content_type, body: bytes, extra_headers=None):
@@ -398,7 +355,12 @@ async def handle_http(reader: asyncio.StreamReader, writer: asyncio.StreamWriter
                 content_len = int(s.split(":", 1)[1].strip())
             elif low.startswith("x-admin-key:"):
                 req_admin_key = s.split(":", 1)[1].strip()
-        body_raw = await asyncio.wait_for(reader.readexactly(content_len), timeout=10.0) if content_len > 0 else b""
+        if content_len < 0 or content_len > 65536:
+            writer.write(http_response("413 Payload Too Large", "text/plain", b"Payload Too Large"))
+            await writer.drain()
+            return
+        if content_len > 0:
+            await asyncio.wait_for(reader.readexactly(content_len), timeout=10.0)
 
         if method == "GET" and path == "/":
             p = os.path.join(UI_DIR, "index.html")
@@ -427,89 +389,13 @@ async def handle_http(reader: asyncio.StreamReader, writer: asyncio.StreamWriter
                 ]
                 writer.write(http_response("200 OK", "application/json", json.dumps({"devices": devs, "privacyProtected": False}).encode("utf-8")))
         elif method == "GET" and path == "/api/health":
-            out = {"status": "ok", "version": "1.0.0", "privacyProtected": not ALLOW_PUBLIC_LIST, "onlineHosts": len(hosts), "ownedDevices": len(device_owners), **stats}
+            out = {"status": "ok", "version": "1.0.1", "privacyProtected": not ALLOW_PUBLIC_LIST, "onlineHosts": len(hosts), "ownedDevices": len(device_owners), **stats}
             writer.write(http_response("200 OK", "application/json", json.dumps(out).encode("utf-8")))
-        elif method == "POST" and path == "/api/screenshot":
-            b = json.loads(body_raw.decode("utf-8"))
-            r, w, _ = await open_local_tunnel(relay_port, b["deviceId"], b.get("token", ""))
-            try:
-                req = struct.pack("<HBB", int(b.get("maxWidth", 1280)), int(b.get("quality", 72)), 0)
-                await ctd_send(w, 0x40, 0, req, 2)
-                resp = await wait_ctd_msg(r, 0x41)
-                orig_w, orig_h, _, _, _, plen = struct.unpack_from("<HHHHBI", resp, 0)
-                img = resp[13:13 + plen]
-                writer.write(http_response("200 OK", "image/jpeg", img, {"X-Orig-W": str(orig_w), "X-Orig-H": str(orig_h)}))
-            finally:
-                w.close()
-        elif method == "POST" and path == "/api/input":
-            b = json.loads(body_raw.decode("utf-8"))
-            r, w, ack = await open_local_tunnel(relay_port, b["deviceId"], b.get("token", ""))
-            try:
-                ow = max(1, int(b.get("origW") or ack.get("width", 1280)))
-                oh = max(1, int(b.get("origH") or ack.get("height", 720)))
-                nx = max(0, min(65535, round(int(b["x"]) * 65535 / ow)))
-                ny = max(0, min(65535, round(int(b["y"]) * 65535 / oh)))
-                for act, seq in ((1, 2), (2, 3)):
-                    await ctd_send(w, 0x30, 3, struct.pack("<BBHHh", act, 1, nx, ny, 0), seq)
-                writer.write(http_response("200 OK", "application/json", b'{"ok":true}'))
-            finally:
-                w.close()
-        elif method == "POST" and path == "/api/clipboard":
-            b = json.loads(body_raw.decode("utf-8"))
-            r, w, _ = await open_local_tunnel(relay_port, b["deviceId"], b.get("token", ""))
-            try:
-                if b.get("action") == "set":
-                    await ctd_send(w, 0x51, 0, str(b.get("text", "")).encode("utf-8"), 2)
-                else:
-                    await ctd_send(w, 0x50, 0, b"", 2)
-                resp = await wait_ctd_msg(r, 0x51)
-                writer.write(http_response("200 OK", "application/json", json.dumps({"ok": True, "text": resp.decode("utf-8", errors="replace")}).encode("utf-8")))
-            finally:
-                w.close()
-        elif method == "POST" and path == "/api/files":
-            b = json.loads(body_raw.decode("utf-8"))
-            r, w, _ = await open_local_tunnel(relay_port, b["deviceId"], b.get("token", ""))
-            try:
-                if b.get("action") == "upload":
-                    rel = str(b.get("remotePath", "")).encode("utf-8")
-                    data = base64.b64decode(b.get("contentBase64", ""))
-                    sha = hashlib.sha256(data).hexdigest().encode("ascii")
-                    payload = struct.pack("<H", len(rel)) + rel + sha + data
-                    await ctd_send(w, 0x62, 5, payload, 2)
-                    resp = await wait_ctd_msg(r, 0x63)
-                elif b.get("action") == "download":
-                    rel = str(b.get("remotePath", "")).encode("utf-8")
-                    await ctd_send(w, 0x64, 5, rel, 2)
-                    raw = await wait_ctd_msg(r, 0x65)
-                    if not raw or raw[0] == 0:
-                        err_len = struct.unpack_from("<H", raw, 65)[0] if len(raw) >= 67 else 0
-                        err_msg = raw[67:67 + err_len].decode("utf-8", errors="replace") if err_len else "Download failed"
-                        resp = json.dumps({"ok": False, "error": err_msg}).encode("utf-8")
-                    else:
-                        sha_hex = raw[1:65].decode("ascii", errors="replace")
-                        file_bytes = raw[67:]
-                        resp = json.dumps({
-                            "ok": True,
-                            "sha256": sha_hex,
-                            "bytes": len(file_bytes),
-                            "contentBase64": base64.b64encode(file_bytes).decode("ascii"),
-                        }).encode("utf-8")
-                else:
-                    await ctd_send(w, 0x60, 5, str(b.get("remotePath", "")).encode("utf-8"), 2)
-                    resp = await wait_ctd_msg(r, 0x61)
-                writer.write(http_response("200 OK", "application/json", resp))
-            finally:
-                w.close()
-        elif method == "POST" and path == "/api/exec":
-            b = json.loads(body_raw.decode("utf-8"))
-            r, w, _ = await open_local_tunnel(relay_port, b["deviceId"], b.get("token", ""))
-            try:
-                req = json.dumps({"command": str(b.get("command", "")), "timeoutMs": 5000}).encode("utf-8")
-                await ctd_send(w, 0x70, 0, req, 2)
-                resp = await wait_ctd_msg(r, 0x71)
-                writer.write(http_response("200 OK", "application/json", resp))
-            finally:
-                w.close()
+        elif method == "POST" and path.startswith("/api/"):
+            # Browser mode is retired: hosts require E2EE, and proxying here meant the relay
+            # received access passwords in clear text.
+            msg = {"ok": False, "error": "browser_mode_retired", "message": "浏览器零安装模式已停用：被控端强制端到端加密，中继不再代理明文会话。请使用 CopyToDesk 桌面客户端。"}
+            writer.write(http_response("410 Gone", "application/json; charset=utf-8", json.dumps(msg, ensure_ascii=False).encode("utf-8")))
         else:
             writer.write(http_response("404 Not Found", "text/plain", b"Not Found"))
         await writer.drain()
@@ -538,8 +424,8 @@ async def main():
 
     relay_srv = await asyncio.start_server(handle_relay_client, args.bind, args.relay_port)
     http_srv = await asyncio.start_server(lambda r, w: handle_http(r, w, args.relay_port), args.bind, args.http_port)
-    print(f"[SignalingRelay-Py v1.0.0] TCP Relay listening on {args.bind}:{args.relay_port} (privacy={not ALLOW_PUBLIC_LIST})", flush=True)
-    print(f"[SignalingRelay-Py v1.0.0] HTTP Web Viewer listening on http://{args.bind}:{args.http_port}", flush=True)
+    print(f"[SignalingRelay-Py v1.0.1] TCP Relay listening on {args.bind}:{args.relay_port} (privacy={not ALLOW_PUBLIC_LIST})", flush=True)
+    print(f"[SignalingRelay-Py v1.0.1] HTTP Web Viewer listening on http://{args.bind}:{args.http_port}", flush=True)
     async with relay_srv, http_srv:
         await asyncio.gather(relay_srv.serve_forever(), http_srv.serve_forever())
 

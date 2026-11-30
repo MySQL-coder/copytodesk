@@ -902,14 +902,30 @@ async fn run_diagnostics(
     }))
 }
 
+/// Only allow plain official-repository URLs: no query strings, fragments, or shell metacharacters.
+fn is_safe_official_url(url: &str) -> bool {
+    const PREFIX: &str = "https://github.com/MySQL-coder/copytodesk";
+    let Some(rest) = url.strip_prefix(PREFIX) else {
+        return false;
+    };
+    if !(rest.is_empty() || rest.starts_with('/')) {
+        return false;
+    }
+    url.len() <= 200
+        && url
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | ':' | '.' | '-' | '_'))
+}
+
 #[tauri::command]
 fn open_external_url(url: String) -> Result<bool, String> {
     let clean = url.trim();
-    if !clean.starts_with("https://github.com/MySQL-coder/copytodesk") {
+    if !is_safe_official_url(clean) {
         return Err("Blocked external URL outside official repository".into());
     }
+    // Never route through `cmd /C start`: cmd.exe would interpret `&`, `|`, `^` in the URL.
     #[cfg(target_os = "windows")]
-    let res = Command::new("cmd").args(["/C", "start", "", clean]).spawn();
+    let res = Command::new("explorer.exe").arg(clean).spawn();
     #[cfg(target_os = "macos")]
     let res = Command::new("open").arg(clean).spawn();
     #[cfg(target_os = "linux")]

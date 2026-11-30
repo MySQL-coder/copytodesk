@@ -50,12 +50,35 @@ window.addEventListener('DOMContentLoaded', () => {
 
   function randomHex(byteCount) {
     const arr = new Uint8Array(byteCount);
-    if (window.crypto && window.crypto.getRandomValues) {
-      window.crypto.getRandomValues(arr);
-    } else {
-      for (let i = 0; i < byteCount; i++) arr[i] = Math.floor(Math.random() * 256);
-    }
+    window.crypto.getRandomValues(arr);
     return Array.from(arr, (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  // Unbiased CSPRNG pick from an alphabet (rejection sampling, never Math.random).
+  function randomFromAlphabet(alphabet, length) {
+    const limit = 256 - (256 % alphabet.length);
+    let out = '';
+    const buf = new Uint8Array(length * 2);
+    while (out.length < length) {
+      window.crypto.getRandomValues(buf);
+      for (const b of buf) {
+        if (b < limit) out += alphabet[b % alphabet.length];
+        if (out.length === length) break;
+      }
+    }
+    return out;
+  }
+
+  const TEMP_PWD_ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
+  const TEMP_PWD_LENGTH = 8;
+  const LEGACY_DEFAULT_TOKEN = 'demo123';
+
+  function generateTempPassword() {
+    return randomFromAlphabet(TEMP_PWD_ALPHABET, TEMP_PWD_LENGTH);
+  }
+
+  function generateDeviceCode() {
+    return randomFromAlphabet('123456789', 1) + randomFromAlphabet('0123456789', 8);
   }
 
   function formatBytes(bytes) {
@@ -131,7 +154,7 @@ window.addEventListener('DOMContentLoaded', () => {
   let lockOnDisconnect = false;
   let sessionViewOnly = false;
   let unreadViewerChats = 0;
-  let currentAppVersion = '1.0.0';
+  let currentAppVersion = '1.0.1';
   let latestReleaseUrl = 'https://github.com/MySQL-coder/copytodesk/releases';
   let audioCtx = null;
   let audioRecordDest = null;
@@ -456,16 +479,42 @@ window.addEventListener('DOMContentLoaded', () => {
         if (Array.isArray(d.savedDevices)) savedDevices = d.savedDevices;
         if (d.connMode === 'direct' || d.connMode === 'relay') connMode = d.connMode;
       }
+      const credsChanged = ensureUniqueHostCredentials();
       if (!deviceSecret) {
         deviceSecret = randomHex(16);
         saveSettings();
-      } else if (fromV1) {
+      } else if (fromV1 || credsChanged) {
         saveSettings();
       }
       updatePermBadge();
     } catch {
       if (!deviceSecret) deviceSecret = randomHex(16);
+      ensureUniqueHostCredentials();
     }
+  }
+
+  // Fresh installs used to share device code 888100200 and password demo123.
+  // Generate a unique device code and a CSPRNG temp password instead, and replace the legacy password.
+  function ensureUniqueHostCredentials() {
+    let changed = false;
+    if (!$('hostDevId').value.trim()) {
+      $('hostDevId').value = generateDeviceCode();
+      changed = true;
+      log('已为本机生成唯一设备代码');
+    }
+    const tok = $('hostToken').value.trim();
+    if (tok.length < 6 || tok === LEGACY_DEFAULT_TOKEN) {
+      $('hostToken').value = generateTempPassword();
+      changed = true;
+      if (tok === LEGACY_DEFAULT_TOKEN) {
+        log('检测到不安全的旧版默认密码 demo123，已自动替换为随机临时密码');
+      }
+    }
+    if ($('connToken').value.trim() === LEGACY_DEFAULT_TOKEN) {
+      $('connToken').value = '';
+      changed = true;
+    }
+    return changed;
   }
 
   function applyConnMode(mode) {
@@ -680,12 +729,10 @@ window.addEventListener('DOMContentLoaded', () => {
     $('hostToken').type = $('hostToken').type === 'password' ? 'text' : 'password';
   });
   $('btnGenPwd').addEventListener('click', () => {
-    const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
-    let p = '';
-    for (let i = 0; i < 6; i++) p += chars[Math.floor(Math.random() * chars.length)];
+    const p = generateTempPassword();
     $('hostToken').value = p;
     saveSettings();
-    toast('已刷新临时密码：' + p);
+    toast(hostRunning ? '已刷新临时密码（点「保存并热重载被控」后生效）：' + p : '已刷新临时密码：' + p);
   });
 
   async function refreshDevices() {
@@ -705,8 +752,22 @@ window.addEventListener('DOMContentLoaded', () => {
       for (const d of data.devices || []) {
         const card = document.createElement('div');
         card.className = 'dev-card';
-        const shield = d.owned ? ' 🛡' : '';
-        card.innerHTML = `<span class="dot ok"></span><div><div style="font-weight:600;font-size:13.5px">${formatDeviceCode(d.deviceId)}${shield}</div><div style="font-size:11.5px;color:var(--muted)">${d.name}</div></div>`;
+        // Relay-supplied names are untrusted: build DOM nodes, never innerHTML.
+        const dot = document.createElement('span');
+        dot.className = 'dot ok';
+        const body = document.createElement('div');
+        const idLine = document.createElement('div');
+        idLine.style.fontWeight = '600';
+        idLine.style.fontSize = '13.5px';
+        idLine.textContent = `${formatDeviceCode(d.deviceId)}${d.owned ? ' 🛡' : ''}`;
+        const nameLine = document.createElement('div');
+        nameLine.style.fontSize = '11.5px';
+        nameLine.style.color = 'var(--muted)';
+        nameLine.textContent = String(d.name || '');
+        body.appendChild(idLine);
+        body.appendChild(nameLine);
+        card.appendChild(dot);
+        card.appendChild(body);
         card.addEventListener('click', () => {
           $('connDevId').value = d.deviceId;
           saveSettings();
@@ -847,7 +908,7 @@ window.addEventListener('DOMContentLoaded', () => {
           token: $('hostToken').value,
           unattendedToken: $('hostPermPwd').value.trim(),
           viewOnlyToken: $('hostViewOnlyPwd').value.trim(),
-          deviceId: $('hostDevId').value.replace(/\s+/g, '') || '888100200',
+          deviceId: $('hostDevId').value.replace(/\s+/g, ''),
           deviceSecret,
           deviceName: `CopyToDesk-${localOs}`,
           relayAddr: relayVal ? relayVal : null,
@@ -1408,8 +1469,17 @@ window.addEventListener('DOMContentLoaded', () => {
       const { maxWidth, quality } = currentQuality();
       const useRelay = connMode === 'relay';
       const targetStr = useRelay
-        ? ($('connDevId').value.replace(/\s+/g, '') || '888100200')
+        ? $('connDevId').value.replace(/\s+/g, '')
         : ($('connDirect').value.trim() || '127.0.0.1:19800');
+      if (!isTauri) {
+        throw new Error('浏览器模式已停用（被控端强制端到端加密），请使用 CopyToDesk 桌面客户端');
+      }
+      if (!targetStr) {
+        throw new Error(useRelay ? '请输入伙伴设备代码' : '请输入远程主机地址');
+      }
+      if (!$('connToken').value) {
+        throw new Error('请输入访问密码');
+      }
 
       if (isTauri) {
         const relayAddr = $('hostRelay').value.trim() || '38.34.13.214:19901';
@@ -2820,14 +2890,17 @@ window.addEventListener('DOMContentLoaded', () => {
         toast('IPC 初始化失败: ' + e, 'err');
       }
     } else {
-      $('modeSubtitle').textContent = '浏览器零安装模式';
-      $('engineDot').className = 'dot ok';
-      $('engineText').textContent = 'Web Canvas2D 模式';
+      // The relay no longer proxies plaintext sessions: hosts require E2EE, and the old
+      // browser path sent the access password to the relay in clear text.
+      $('modeSubtitle').textContent = '浏览器模式已停用';
+      $('engineDot').className = 'dot warn';
+      $('engineText').textContent = '请使用桌面客户端';
       $('btnStartHost').disabled = true;
-      $('hostBadge').textContent = '浏览器仅支持控制端';
-      $('hostAddrHint').textContent = '浏览器模式请通过中继设备码连接；本机被控请使用桌面安装包。';
+      $('btnConnect').disabled = true;
+      $('hostBadge').textContent = '浏览器模式已停用';
+      $('hostAddrHint').textContent = '为保证端到端加密，浏览器零安装模式已停用。请下载 CopyToDesk 桌面客户端（GitHub Releases）。';
+      log('浏览器零安装模式已停用：被控端强制端到端加密，中继不再代理明文会话。');
       applyConnMode('relay');
-      await refreshDevices();
     }
   }
 

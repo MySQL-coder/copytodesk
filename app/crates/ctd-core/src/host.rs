@@ -115,10 +115,11 @@ impl Default for HostConfig {
     fn default() -> Self {
         Self {
             bind_addr: "0.0.0.0:19800".to_string(),
-            token: "demo123".to_string(),
+            // No shared defaults: callers must supply a unique device id and a strong token.
+            token: String::new(),
             unattended_token: String::new(),
             view_only_token: String::new(),
-            device_id: "888100200".to_string(),
+            device_id: String::new(),
             device_secret: String::new(),
             device_name: std::env::consts::OS.to_string(),
             relay_addr: Some("38.34.13.214:19901".to_string()),
@@ -164,51 +165,98 @@ pub struct HostStatus {
     pub audio_supported: bool,
 }
 
-/// Sliding-window brute-force rate limiter (max 5 failed attempts in 60s -> 15s cooldown).
+const AUTH_WINDOW: Duration = Duration::from_secs(60);
+const AUTH_MAX_FAILURES: usize = 5;
+const AUTH_COOLDOWN: Duration = Duration::from_secs(15);
+const AUTH_MAX_TRACKED_SOURCES: usize = 4096;
+
+#[derive(Default)]
+struct AuthBucket {
+    failures: VecDeque<Instant>,
+    locked_until: Option<Instant>,
+}
+
+/// Per-source sliding-window brute-force limiter (5 failures in 60s -> 15s cooldown for that source only).
+/// Keyed by remote IP so one attacker cannot lock the owner out of their own machine.
 pub struct AuthRateLimiter {
-    inner: std::sync::Mutex<(VecDeque<Instant>, Option<Instant>)>,
+    inner: std::sync::Mutex<HashMap<String, AuthBucket>>,
 }
 
 impl AuthRateLimiter {
     pub fn new() -> Self {
         Self {
-            inner: std::sync::Mutex::new((VecDeque::new(), None)),
+            inner: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
-    pub fn is_locked_out(&self) -> bool {
+    pub fn is_locked_out(&self, source: &str) -> bool {
         let mut g = self.inner.lock().unwrap();
         let now = Instant::now();
-        if let Some(until) = g.1 {
-            if now < until {
-                return true;
+        if let Some(b) = g.get_mut(source) {
+            if let Some(until) = b.locked_until {
+                if now < until {
+                    return true;
+                }
+                b.locked_until = None;
             }
-            g.1 = None;
         }
         false
     }
 
-    pub fn record_failure(&self) {
+    pub fn record_failure(&self, source: &str) {
         let mut g = self.inner.lock().unwrap();
         let now = Instant::now();
-        while let Some(&front) = g.0.front() {
-            if now.duration_since(front) > Duration::from_secs(60) {
-                g.0.pop_front();
+        if g.len() >= AUTH_MAX_TRACKED_SOURCES && !g.contains_key(source) {
+            g.retain(|_, b| {
+                b.locked_until.map(|u| u > now).unwrap_or(false)
+                    || b
+                        .failures
+                        .back()
+                        .map(|t| now.duration_since(*t) <= AUTH_WINDOW)
+                        .unwrap_or(false)
+            });
+        }
+        let b = g.entry(source.to_string()).or_default();
+        while let Some(&front) = b.failures.front() {
+            if now.duration_since(front) > AUTH_WINDOW {
+                b.failures.pop_front();
             } else {
                 break;
             }
         }
-        g.0.push_back(now);
-        if g.0.len() >= 5 {
-            g.1 = Some(now + Duration::from_secs(15));
+        b.failures.push_back(now);
+        if b.failures.len() >= AUTH_MAX_FAILURES {
+            b.locked_until = Some(now + AUTH_COOLDOWN);
         }
     }
 
-    pub fn record_success(&self) {
+    pub fn record_success(&self, source: &str) {
         let mut g = self.inner.lock().unwrap();
-        g.0.clear();
-        g.1 = None;
+        g.remove(source);
     }
+}
+
+/// Minimum length for any access password accepted by the Host.
+pub const MIN_TOKEN_LEN: usize = 6;
+/// Legacy shipped default password that must never be accepted again.
+const LEGACY_DEFAULT_TOKEN: &str = "demo123";
+
+fn validate_token(label: &str, token: &str, required: bool) -> Result<(), String> {
+    let t = token.trim();
+    if t.is_empty() {
+        return if required {
+            Err(format!("{label}不能为空"))
+        } else {
+            Ok(())
+        };
+    }
+    if t.chars().count() < MIN_TOKEN_LEN {
+        return Err(format!("{label}至少需要 {MIN_TOKEN_LEN} 位"));
+    }
+    if t == LEGACY_DEFAULT_TOKEN {
+        return Err(format!("{label}不能使用旧版默认值 demo123，请更换"));
+    }
+    Ok(())
 }
 
 fn constant_time_token_eq(a: &str, b: &str) -> bool {
@@ -344,6 +392,18 @@ fn discover_lan_endpoints(bind_addr: &str) -> Vec<String> {
 
 impl HostHandle {
     pub async fn start(mut cfg: HostConfig) -> Result<Self, String> {
+        validate_token("临时访问密码", &cfg.token, true)?;
+        validate_token("无人值守密码", &cfg.unattended_token, false)?;
+        validate_token("只读演示密码", &cfg.view_only_token, false)?;
+        cfg.device_id = cfg.device_id.trim().to_string();
+        let uses_relay = cfg
+            .relay_addr
+            .as_deref()
+            .map(|r| !r.trim().is_empty())
+            .unwrap_or(false);
+        if uses_relay && cfg.device_id.is_empty() {
+            return Err("使用中继时必须设置本机设备代码".into());
+        }
         if cfg.file_root.as_os_str().is_empty() || cfg.file_root.is_relative() {
             cfg.file_root = default_shared_files_dir();
         }
@@ -631,10 +691,11 @@ impl HostHandle {
                 tokio::select! {
                     _ = srv_state.stop_notify.notified() => break,
                     res = listener.accept() => {
-                        if let Ok((stream, _)) = res {
+                        if let Ok((stream, peer)) = res {
                             let _ = stream.set_nodelay(true);
                             let st = srv_state.clone();
-                            tokio::spawn(async move { handle_client(st, stream).await; });
+                            let source = format!("direct:{}", peer.ip());
+                            tokio::spawn(async move { handle_client(st, stream, source).await; });
                         }
                     }
                 }
@@ -842,7 +903,16 @@ async fn relay_loop(state: Arc<SharedState>, relay_addr: String) {
                                                         if tokio::time::timeout(Duration::from_secs(5), r.read_line(&mut ok)).await.is_ok()
                                                             && ok.starts_with("OK TUNNEL")
                                                         {
-                                                            handle_client(st, r.into_inner()).await;
+                                                            // v1.0.1+ relays append the viewer's public IP so brute-force
+                                                            // limiting stays per-attacker even through the relay.
+                                                            let peer_ip = ok
+                                                                .trim()
+                                                                .strip_prefix("OK TUNNEL")
+                                                                .map(str::trim)
+                                                                .filter(|s| !s.is_empty() && s.len() <= 64)
+                                                                .unwrap_or("unknown");
+                                                            let source = format!("relay:{peer_ip}");
+                                                            handle_client(st, r.into_inner(), source).await;
                                                         }
                                                     }
                                                 }
@@ -872,8 +942,8 @@ async fn relay_loop(state: Arc<SharedState>, relay_addr: String) {
 
 type WriterGuard = Arc<Mutex<(tokio::net::tcp::OwnedWriteHalf, u32, Option<SendCipher>)>>;
 
-async fn handle_client(state: Arc<SharedState>, stream: TcpStream) {
-    if state.auth_limiter.is_locked_out() {
+async fn handle_client(state: Arc<SharedState>, stream: TcpStream, source: String) {
+    if state.auth_limiter.is_locked_out(&source) {
         return;
     }
 
@@ -906,11 +976,11 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream) {
             let Ok(Ok((h_hdr, h_ct))) =
                 tokio::time::timeout(Duration::from_secs(6), read_frame(&mut rd)).await
             else {
-                state.auth_limiter.record_failure();
+                state.auth_limiter.record_failure(&source);
                 return;
             };
             if h_hdr.msg_type != MsgType::Hello {
-                state.auth_limiter.record_failure();
+                state.auth_limiter.record_failure(&source);
                 return;
             }
             // Try temporary token, unattended permanent token, then optional view-only token
@@ -930,18 +1000,18 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream) {
                 }
             }
             let Some((send_c, recv_c, h_pt)) = opened_opt else {
-                state.auth_limiter.record_failure();
+                state.auth_limiter.record_failure(&source);
                 return;
             };
             let Ok(hello) = serde_json::from_slice::<HelloPayload>(&h_pt) else {
-                state.auth_limiter.record_failure();
+                state.auth_limiter.record_failure(&source);
                 return;
             };
             (Some(recv_c), Some(send_c), hello)
         }
         MsgType::Hello => {
             if state.cfg.require_e2ee {
-                state.auth_limiter.record_failure();
+                state.auth_limiter.record_failure(&source);
                 return;
             }
             let Ok(hello) = serde_json::from_slice::<HelloPayload>(&first_payload) else {
@@ -953,10 +1023,10 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream) {
     };
 
     let Some(token_view_only) = verify_host_token_role(&hello.token, &state.cfg) else {
-        state.auth_limiter.record_failure();
+        state.auth_limiter.record_failure(&source);
         return;
     };
-    state.auth_limiter.record_success();
+    state.auth_limiter.record_success(&source);
 
     let is_view_only = token_view_only || hello.request_view_only;
     let session_id = format!("{:08x}", rand::random::<u32>());
@@ -1885,16 +1955,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rate_limiter_locks_after_five_failures_and_clears_on_success() {
+    fn rate_limiter_is_per_source_and_clears_on_success() {
         let lim = AuthRateLimiter::new();
+        let attacker = "relay:203.0.113.9";
+        let owner = "direct:192.168.1.20";
         for _ in 0..4 {
-            assert!(!lim.is_locked_out());
-            lim.record_failure();
+            assert!(!lim.is_locked_out(attacker));
+            lim.record_failure(attacker);
         }
-        assert!(!lim.is_locked_out());
-        lim.record_failure();
-        assert!(lim.is_locked_out());
-        lim.record_success();
-        assert!(!lim.is_locked_out());
+        assert!(!lim.is_locked_out(attacker));
+        lim.record_failure(attacker);
+        assert!(lim.is_locked_out(attacker));
+        // An attacker hammering wrong passwords must not lock out a different source.
+        assert!(!lim.is_locked_out(owner));
+        lim.record_success(attacker);
+        assert!(!lim.is_locked_out(attacker));
+    }
+
+    #[test]
+    fn token_validation_rejects_weak_and_legacy_defaults() {
+        assert!(validate_token("t", "", true).is_err());
+        assert!(validate_token("t", "", false).is_ok());
+        assert!(validate_token("t", "abc12", true).is_err());
+        assert!(validate_token("t", "demo123", true).is_err());
+        assert!(validate_token("t", "k7m2xq9p", true).is_ok());
     }
 }

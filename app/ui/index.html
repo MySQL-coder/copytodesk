@@ -476,7 +476,7 @@
             <span>本机设备代码</span>
             <button id="btnCopyCode" class="icon-btn" title="复制设备代码">📋</button>
           </div>
-          <div class="code-value selectable" id="displayCode">888 100 200</div>
+          <div class="code-value selectable" id="displayCode">—</div>
           <div style="font-size:11.5px;color:var(--text-2)" id="hostAddrHint">局域网直连监听：0.0.0.0:19800（同局域网自动直连）</div>
         </div>
 
@@ -490,7 +490,7 @@
             </div>
           </div>
           <div class="pwd-row">
-            <input id="hostToken" class="pwd-input" type="text" value="demo123" />
+            <input id="hostToken" class="pwd-input" type="text" value="" placeholder="至少 6 位" autocomplete="off" />
           </div>
           <div style="font-size:11.5px;color:var(--muted)">端到端密钥派生绑定此密码，中继服务器无法解密</div>
         </div>
@@ -514,11 +514,11 @@
         </div>
         <div class="field" id="fieldRelay" style="display:none">
           <label>伙伴设备代码 (优先局域网直连，跨网自动中继)</label>
-          <input id="connDevId" class="input" value="888100200" placeholder="请输入设备代码" />
+          <input id="connDevId" class="input" value="" placeholder="请输入伙伴设备代码" />
         </div>
         <div class="field">
           <label>访问密码（临时密码或无人值守密码）</label>
-          <input id="connToken" class="input" value="demo123" placeholder="输入对方临时或固定密码" />
+          <input id="connToken" class="input" value="" placeholder="输入对方临时或固定密码" autocomplete="off" />
         </div>
         <button id="btnConnect" class="btn">立即连接</button>
       </div>
@@ -785,7 +785,7 @@
       </div>
       <div class="two-col">
         <div class="field"><label>本机监听地址 (0.0.0.0 允许同局域网 P2P 自动直连)</label><input id="hostBind" class="input" value="0.0.0.0:19800" /></div>
-        <div class="field"><label>本机设备代码 (首次注册后自动绑定本机防抢注密钥)</label><input id="hostDevId" class="input" value="888100200" /></div>
+        <div class="field"><label>本机设备代码 (首次注册后自动绑定本机防抢注密钥)</label><input id="hostDevId" class="input" value="" placeholder="首次启动自动生成唯一代码" /></div>
         <div class="field"><label>中继服务器地址 (可选，留空仅直连)</label><input id="hostRelay" class="input" value="38.34.13.214:19901" placeholder="例如 38.34.13.214:19901" /></div>
         <div class="field"><label>固定无人值守密码（可选，拥有完整控制权限）</label><input id="hostPermPwd" class="input" type="password" value="" placeholder="留空则仅允许首页临时密码连接" /></div>
       </div>
@@ -844,7 +844,7 @@
           <span>允许远程键鼠控制 (Win32 / macOS CoreGraphics / Linux XTest)</span>
         </label>
         <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
-          <input type="checkbox" id="hostExec" checked style="width:16px;height:16px" />
+          <input type="checkbox" id="hostExec" style="width:16px;height:16px" />
           <span>允许受控白名单命令 (echo / hostname / whoami)</span>
         </label>
       </div>
