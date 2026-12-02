@@ -178,6 +178,14 @@ async fn perform_e2ee_hello(
         return Err("握手认证被拒绝（密码错误）".into());
     }
     let ack: HelloAckPayload = serde_json::from_slice(&payload).map_err(|e| e.to_string())?;
+    tracing::info!(
+        client = %client_name,
+        e2ee_v2 = use_v2_kdf,
+        view_only = ack.view_only,
+        width = ack.width,
+        height = ack.height,
+        "E2EE session authenticated"
+    );
     Ok((stream, ack, send_c, recv_c))
 }
 

@@ -26,6 +26,14 @@ jobs:
         with:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run Repository Integrity, CSP & MCP E2EE Gate
+        run: python3 scripts/verify_repo.py
       - name: Run ctd-protocol & ctd-core unit tests
         working-directory: app
         run: cargo test -p ctd-protocol -p ctd-core
@@ -73,6 +81,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.platform == 'macos-universal' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app
+          key: ${{ matrix.platform }}
 
       - name: Install Linux Tauri & Capture system dependencies
         if: matrix.os == 'ubuntu-22.04'
