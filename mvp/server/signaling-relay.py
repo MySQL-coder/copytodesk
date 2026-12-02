@@ -70,7 +70,14 @@ def load_device_owners() -> dict:
             with open(OWNERS_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 if isinstance(data, dict):
-                    return {str(k): str(v) for k, v in data.items()}
+                    out = {}
+                    for k, v in data.items():
+                        ks = str(k)
+                        if isinstance(v, dict) and v.get("v") == 2 and isinstance(v.get("hmacKey"), str):
+                            out[ks] = {"v": 2, "hmacKey": v["hmacKey"].lower()}
+                        elif isinstance(v, str) and v:
+                            out[ks] = v
+                    return out
         except Exception as e:
             print(f"[Relay] Warn loading device_owners.json: {e}", flush=True)
     return {}
@@ -81,12 +88,17 @@ def save_device_owners(owners: dict):
     try:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(owners, f, indent=2, ensure_ascii=False)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
         os.replace(tmp, OWNERS_FILE)
     except Exception as e:
         print(f"[Relay] Warn saving device_owners.json: {e}", flush=True)
 
 
 device_owners = load_device_owners()
+TUNNEL_IDLE_TIMEOUT = 300.0
 
 
 def set_nodelay(writer):
@@ -94,6 +106,7 @@ def set_nodelay(writer):
     if sock is not None:
         try:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
         except OSError:
             pass
 
@@ -101,7 +114,7 @@ def set_nodelay(writer):
 async def pipe_one_way(src_reader, dst_writer):
     try:
         while True:
-            data = await src_reader.read(65536)
+            data = await asyncio.wait_for(src_reader.read(65536), timeout=TUNNEL_IDLE_TIMEOUT)
             if not data:
                 break
             stats["totalBytesRelayed"] += len(data)
@@ -459,7 +472,7 @@ async def handle_http(reader: asyncio.StreamReader, writer: asyncio.StreamWriter
                 ]
                 writer.write(http_response("200 OK", "application/json", json.dumps({"devices": devs, "privacyProtected": False}).encode("utf-8")))
         elif method == "GET" and path == "/api/health":
-            out = {"status": "ok", "version": "1.1.0", "privacyProtected": not ALLOW_PUBLIC_LIST, "onlineHosts": len(hosts), "ownedDevices": len(device_owners), **stats}
+            out = {"status": "ok", "version": "1.1.1", "privacyProtected": not ALLOW_PUBLIC_LIST, "onlineHosts": len(hosts), "ownedDevices": len(device_owners), **stats}
             writer.write(http_response("200 OK", "application/json", json.dumps(out).encode("utf-8")))
         elif method == "POST" and path.startswith("/api/"):
             # Browser mode is retired: hosts require E2EE, and proxying here meant the relay
@@ -494,8 +507,8 @@ async def main():
 
     relay_srv = await asyncio.start_server(handle_relay_client, args.bind, args.relay_port)
     http_srv = await asyncio.start_server(lambda r, w: handle_http(r, w, args.relay_port), args.bind, args.http_port)
-    print(f"[SignalingRelay-Py v1.1.0] TCP Relay listening on {args.bind}:{args.relay_port} (privacy={not ALLOW_PUBLIC_LIST})", flush=True)
-    print(f"[SignalingRelay-Py v1.1.0] HTTP Web Viewer listening on http://{args.bind}:{args.http_port}", flush=True)
+    print(f"[SignalingRelay-Py v1.1.1] TCP Relay listening on {args.bind}:{args.relay_port} (privacy={not ALLOW_PUBLIC_LIST})", flush=True)
+    print(f"[SignalingRelay-Py v1.1.1] HTTP Web Viewer listening on http://{args.bind}:{args.http_port}", flush=True)
     async with relay_srv, http_srv:
         await asyncio.gather(relay_srv.serve_forever(), http_srv.serve_forever())
 

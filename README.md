@@ -1,4 +1,4 @@
-# CopyToDesk — Clean-Room Cross-Platform Remote Desktop (`v1.1.0`)
+# CopyToDesk — Clean-Room Cross-Platform Remote Desktop (`v1.1.1`)
 
 Clean-Room 跨平台远程控制工作台（**Windows / macOS Universal / Linux**），支持零独立显卡纯 CPU 多核并行复合瓦片推流、端到端加密（E2EE）与局域网 P2P 自动直连竞速。
 
@@ -19,6 +19,7 @@ Clean-Room 跨平台远程控制工作台（**Windows / macOS Universal / Linux*
 - **P5 多核二进制极致性能与无人值守闭环**：`std::thread::scope` 多核并行脏瓦片编码与并行缩放、Tauri v2 `Channel<InvokeResponseBody>` 零 Base64 原生二进制 `ArrayBuffer` 推流、三端免管理员开机静默自启 + 防系统休眠唤醒保活、远端鼠标右键复制无感自动回传剪贴板、自定义持久化共享目录与整文件夹递归拖拽上传（含远程画面悬浮直传进度）。
 - **P6 实时音频、隐私屏、免配置发现与会话录像**：`ChannelId::Audio` 24 kHz IMA-ADPCM 4:1 系统声音实时加密回传（Windows 原生 WASAPI Loopback + Linux PulseAudio 监听 + 静音零带宽门限 + WebAudio 播放）、远程办公防窥隐私屏遮罩（`content_protected` 抓屏穿透 + 鼠标点击穿透 + 断开自动恢复 + 托盘一键恢复）与断开自动锁屏、局域网 `19802/UDP` 免配置广播自动发现伙伴设备、音画同步本地 `.webm` 会话流式录像存证。
 - **P7 `v1.0.0` 正式版协作与安全收官**：强制 E2EE 防明文降级 + 14 工具 AI MCP Server 全面升级 `X25519 + ChaCha20-Poly1305` 端到端加密、只读演示密码与会话级「仅观看」权限硬隔离、双端实时加密聊天浮窗（`MsgType::ChatMsg`）、远端整文件夹零依赖流式 `.zip` 打包下载、远程画面一键原画无损 PNG 截屏落盘、应用内在线版本更新检测与一键网络权限自检、公网中继单 IP 防洪泛限流保护。
+- **`v1.0.1 – v1.1.1` 安全加固与性能跃升**：零共享默认凭据（CSPRNG 唯一设备号与随机临时密码）、按来源 IP 隔离防爆破限流、严格 Tauri CSP 与 `E2EE v2` 10 万轮加盐 `PBKDF2-HMAC-SHA256` 密钥拉伸 + `X25519` 低阶点拒绝、中继 `REGISTER2` 防重放挑战-响应归属认证（`0o600` 持久化 + `SO_KEEPALIVE` 300s 僵尸隧道回收）、无控制端按需零抓屏休眠、多控制端拥塞隔离与双向 4 窗口流水线高速分块上传/下载。
 
 ## 仓库结构
 

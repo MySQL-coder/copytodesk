@@ -15,7 +15,7 @@ use ctd_protocol::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::Arc;
@@ -890,6 +890,55 @@ impl RemoteClient {
         Self::await_upload_ack(rx).await
     }
 
+    async fn enqueue_download_chunk(
+        &self,
+        remote_path: &str,
+        offset: u64,
+    ) -> Result<oneshot::Receiver<Vec<u8>>, String> {
+        let req = DownloadChunkReq {
+            path: remote_path.to_string(),
+            offset,
+            max_bytes: FILE_CHUNK_SIZE as u32,
+        };
+        let req_bytes = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
+        let (otx, orx) = oneshot::channel();
+        {
+            let mut map = self.waiters.lock().await;
+            map.entry(MsgType::FileDownloadChunkResp as u8)
+                .or_default()
+                .push_back(otx);
+        }
+        self.send_fast(MsgType::FileDownloadChunkReq, ChannelId::File, req_bytes)?;
+        Ok(orx)
+    }
+
+    async fn await_download_chunk(
+        orx: oneshot::Receiver<Vec<u8>>,
+    ) -> Result<(u64, bool, Vec<u8>), String> {
+        let resp = timeout(Duration::from_millis(30_000), orx)
+            .await
+            .map_err(|_| "RPC response timeout".to_string())?
+            .map_err(|_| "Connection closed".to_string())?;
+        if resp.is_empty() {
+            return Err("Empty download response".into());
+        }
+        if resp[0] == 0 {
+            return Err(String::from_utf8_lossy(&resp[1..]).to_string());
+        }
+        if resp.len() < 50 {
+            return Err("Truncated download chunk header".into());
+        }
+        let total_size = u64::from_le_bytes(resp[1..9].try_into().unwrap());
+        let eof = resp[17] == 1;
+        let expected_chunk_hash = &resp[18..50];
+        let chunk = &resp[50..];
+        let actual_chunk_hash = Sha256::digest(chunk);
+        if actual_chunk_hash.as_slice() != expected_chunk_hash {
+            return Err("Download chunk SHA-256 verification failed".into());
+        }
+        Ok((total_size, eof, chunk.to_vec()))
+    }
+
     pub async fn download_file_to_path<P>(
         &self,
         remote_path: &str,
@@ -899,72 +948,86 @@ impl RemoteClient {
     where
         P: FnMut(u64, u64),
     {
+        const DOWNLOAD_WINDOW: usize = 4;
         if let Some(parent) = local_dest.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         self.download_cancel.store(false, Ordering::Release);
         let part_path = PathBuf::from(format!("{}.ctdpart", local_dest.to_string_lossy()));
-        let mut out_file = std::fs::File::create(&part_path).map_err(|e| e.to_string())?;
+        let raw_file = std::fs::File::create(&part_path).map_err(|e| e.to_string())?;
+        let mut out_file = BufWriter::with_capacity(256 * 1024, raw_file);
         let mut full_hasher = Sha256::new();
-        let mut offset = 0u64;
+        let mut written = 0u64;
 
-        loop {
-            if self.download_cancel.load(Ordering::Acquire) {
-                drop(out_file);
-                let _ = std::fs::remove_file(&part_path);
-                return Err("传输已取消".into());
-            }
-            let req = DownloadChunkReq {
-                path: remote_path.to_string(),
-                offset,
-                max_bytes: FILE_CHUNK_SIZE as u32,
-            };
-            let req_bytes = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
-            let resp = self
-                .request_rpc(
-                    MsgType::FileDownloadChunkReq,
-                    MsgType::FileDownloadChunkResp,
-                    ChannelId::File,
-                    req_bytes,
-                    20_000,
-                )
-                .await?;
-            if resp.is_empty() {
-                let _ = std::fs::remove_file(&part_path);
-                return Err("Empty download response".into());
-            }
-            if resp[0] == 0 {
-                let _ = std::fs::remove_file(&part_path);
-                return Err(String::from_utf8_lossy(&resp[1..]).to_string());
-            }
-            if resp.len() < 50 {
-                let _ = std::fs::remove_file(&part_path);
-                return Err("Truncated download chunk header".into());
-            }
-            let total_size = u64::from_le_bytes(resp[1..9].try_into().unwrap());
-            let eof = resp[17] == 1;
-            let expected_chunk_hash = &resp[18..50];
-            let chunk = &resp[50..];
+        let cleanup_err = |f: BufWriter<std::fs::File>, p: &Path, msg: String| -> Result<DownloadResult, String> {
+            drop(f);
+            let _ = std::fs::remove_file(p);
+            Err(msg)
+        };
 
-            let actual_chunk_hash = Sha256::digest(chunk);
-            if actual_chunk_hash.as_slice() != expected_chunk_hash {
-                let _ = std::fs::remove_file(&part_path);
-                return Err("Download chunk SHA-256 verification failed".into());
-            }
+        if self.download_cancel.load(Ordering::Acquire) {
+            return cleanup_err(out_file, &part_path, "传输已取消".into());
+        }
 
-            if !chunk.is_empty() {
-                out_file.write_all(chunk).map_err(|e| e.to_string())?;
-                full_hasher.update(chunk);
-                offset += chunk.len() as u64;
+        // Fetch first chunk to discover total_size immediately
+        let first_rx = match self.enqueue_download_chunk(remote_path, 0).await {
+            Ok(rx) => rx,
+            Err(e) => return cleanup_err(out_file, &part_path, e),
+        };
+        let (total_size, first_eof, first_chunk) = match Self::await_download_chunk(first_rx).await {
+            Ok(v) => v,
+            Err(e) => return cleanup_err(out_file, &part_path, e),
+        };
+        if !first_chunk.is_empty() {
+            if let Err(e) = out_file.write_all(&first_chunk) {
+                return cleanup_err(out_file, &part_path, e.to_string());
             }
-            on_progress(offset, total_size);
+            full_hasher.update(&first_chunk);
+            written += first_chunk.len() as u64;
+        }
+        on_progress(written, total_size);
 
-            if eof || offset >= total_size {
-                break;
+        // v1.1.1: 4-chunk sliding-window pipelined download for remaining chunks (~4x WAN throughput)
+        if !first_eof && written < total_size {
+            let chunk_step = (first_chunk.len() as u64).max(FILE_CHUNK_SIZE as u64);
+            let mut next_req_offset = written;
+            let mut in_flight: VecDeque<oneshot::Receiver<Vec<u8>>> =
+                VecDeque::with_capacity(DOWNLOAD_WINDOW);
+
+            while next_req_offset < total_size || !in_flight.is_empty() {
+                if self.download_cancel.load(Ordering::Acquire) {
+                    return cleanup_err(out_file, &part_path, "传输已取消".into());
+                }
+                while next_req_offset < total_size && in_flight.len() < DOWNLOAD_WINDOW {
+                    match self.enqueue_download_chunk(remote_path, next_req_offset).await {
+                        Ok(rx) => in_flight.push_back(rx),
+                        Err(e) => return cleanup_err(out_file, &part_path, e),
+                    }
+                    next_req_offset = next_req_offset.saturating_add(chunk_step);
+                }
+                if let Some(rx) = in_flight.pop_front() {
+                    let (ts, eof, chunk) = match Self::await_download_chunk(rx).await {
+                        Ok(v) => v,
+                        Err(e) => return cleanup_err(out_file, &part_path, e),
+                    };
+                    if !chunk.is_empty() {
+                        if let Err(e) = out_file.write_all(&chunk) {
+                            return cleanup_err(out_file, &part_path, e.to_string());
+                        }
+                        full_hasher.update(&chunk);
+                        written += chunk.len() as u64;
+                    }
+                    on_progress(written, ts.max(total_size));
+                    if eof || written >= total_size {
+                        break;
+                    }
+                }
             }
         }
 
-        out_file.flush().map_err(|e| e.to_string())?;
+        if let Err(e) = out_file.flush() {
+            return cleanup_err(out_file, &part_path, e.to_string());
+        }
         drop(out_file);
 
         if local_dest.exists() {
@@ -976,7 +1039,7 @@ impl RemoteClient {
             ok: true,
             remote_path: remote_path.to_string(),
             local_path: local_dest.to_string_lossy().to_string(),
-            bytes: offset,
+            bytes: written,
             sha256: hex::encode(full_hasher.finalize()),
         })
     }

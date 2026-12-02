@@ -1271,6 +1271,7 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream, source: Strin
     });
 
     let active_uploads: ActiveUploads = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let active_download: ActiveDownload = Arc::new(std::sync::Mutex::new(None));
 
     loop {
         let frame_res = tokio::select! {
@@ -1523,8 +1524,9 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream, source: Strin
             }
             MsgType::FileDownloadChunkReq => {
                 let root = state.cfg.file_root.clone();
+                let dl_cache = active_download.clone();
                 let resp = tokio::task::spawn_blocking(move || {
-                    handle_file_download_chunk(&root, &payload)
+                    handle_file_download_chunk(&root, &payload, &dl_cache)
                 })
                 .await
                 .unwrap_or_else(|e| encode_download_chunk_err(&e.to_string()));
@@ -2012,7 +2014,20 @@ fn encode_download_chunk_err(msg: &str) -> Vec<u8> {
     out
 }
 
-fn handle_file_download_chunk(root: &Path, payload: &[u8]) -> Vec<u8> {
+struct CachedDownload {
+    path: PathBuf,
+    file: std::fs::File,
+    total_size: u64,
+    pos: u64,
+}
+
+type ActiveDownload = Arc<std::sync::Mutex<Option<CachedDownload>>>;
+
+fn handle_file_download_chunk(
+    root: &Path,
+    payload: &[u8],
+    dl_cache: &ActiveDownload,
+) -> Vec<u8> {
     let Ok(req) = serde_json::from_slice::<DownloadChunkReq>(payload) else {
         return encode_download_chunk_err("Invalid download request JSON");
     };
@@ -2020,22 +2035,45 @@ fn handle_file_download_chunk(root: &Path, payload: &[u8]) -> Vec<u8> {
         Ok(t) => t,
         Err(e) => return encode_download_chunk_err(&e),
     };
-    let Ok(meta) = std::fs::metadata(&target) else {
-        return encode_download_chunk_err("File not found");
-    };
-    if meta.is_dir() {
-        return encode_download_chunk_err("Cannot download a directory");
-    }
-    let total_size = meta.len();
     let max_bytes = (req.max_bytes as usize).clamp(4096, FILE_CHUNK_SIZE * 4);
-    let mut f = match std::fs::File::open(&target) {
-        Ok(f) => f,
-        Err(e) => return encode_download_chunk_err(&e.to_string()),
+
+    let mut guard = match dl_cache.lock() {
+        Ok(g) => g,
+        Err(_) => return encode_download_chunk_err("Download cache lock poisoned"),
     };
-    if req.offset > 0 && req.offset < total_size {
-        if let Err(e) = f.seek(SeekFrom::Start(req.offset)) {
+
+    let reuse = guard
+        .as_ref()
+        .map(|c| c.path == target && req.offset > 0)
+        .unwrap_or(false);
+    if !reuse {
+        *guard = None;
+        let Ok(meta) = std::fs::metadata(&target) else {
+            return encode_download_chunk_err("File not found");
+        };
+        if meta.is_dir() {
+            return encode_download_chunk_err("Cannot download a directory");
+        }
+        let f = match std::fs::File::open(&target) {
+            Ok(f) => f,
+            Err(e) => return encode_download_chunk_err(&e.to_string()),
+        };
+        *guard = Some(CachedDownload {
+            path: target,
+            file: f,
+            total_size: meta.len(),
+            pos: 0,
+        });
+    }
+
+    let cached = guard.as_mut().unwrap();
+    let total_size = cached.total_size;
+    if req.offset < total_size && cached.pos != req.offset {
+        if let Err(e) = cached.file.seek(SeekFrom::Start(req.offset)) {
+            *guard = None;
             return encode_download_chunk_err(&e.to_string());
         }
+        cached.pos = req.offset;
     }
 
     let to_read = if req.offset >= total_size {
@@ -2045,15 +2083,22 @@ fn handle_file_download_chunk(root: &Path, payload: &[u8]) -> Vec<u8> {
     };
     let mut chunk = vec![0u8; to_read];
     if to_read > 0 {
-        if let Err(e) = f.read_exact(&mut chunk) {
+        if let Err(e) = cached.file.read_exact(&mut chunk) {
+            *guard = None;
             return encode_download_chunk_err(&e.to_string());
         }
+        cached.pos += chunk.len() as u64;
     }
     let eof = if req.offset + (chunk.len() as u64) >= total_size {
         1u8
     } else {
         0u8
     };
+    if eof == 1 {
+        *guard = None;
+    }
+    drop(guard);
+
     let digest = Sha256::digest(&chunk);
 
     let mut out = Vec::with_capacity(50 + chunk.len());

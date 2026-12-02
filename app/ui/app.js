@@ -154,7 +154,7 @@ window.addEventListener('DOMContentLoaded', () => {
   let lockOnDisconnect = false;
   let sessionViewOnly = false;
   let unreadViewerChats = 0;
-  let currentAppVersion = '1.1.0';
+  let currentAppVersion = '1.1.1';
   let latestReleaseUrl = 'https://github.com/MySQL-coder/copytodesk/releases';
   let audioCtx = null;
   let audioRecordDest = null;
@@ -1346,6 +1346,7 @@ window.addEventListener('DOMContentLoaded', () => {
           cvs.height = bmp.height;
         }
         ctx.drawImage(bmp, 0, 0);
+        if (typeof bmp.close === 'function') bmp.close();
         const dt = (performance.now() - t0).toFixed(0);
         $('hud').textContent = `${origW}×${origH} · ${dt}ms · Web Canvas2D`;
       } catch (e) {
