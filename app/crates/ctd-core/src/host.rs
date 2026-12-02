@@ -7,9 +7,7 @@
 
 use crate::audio::{is_audio_loopback_supported, spawn_audio_loopback};
 use crate::capture::{create_capturer, now_us};
-use crate::host_auth::{
-    compute_ownership_proof, validate_token, verify_host_token_role, AuthRateLimiter,
-};
+use crate::host_auth::{compute_ownership_proof, validate_token, verify_host_token_role};
 use crate::host_files::{
     cleanup_active_uploads, encode_download_chunk_err, handle_file_action, handle_file_download,
     handle_file_download_chunk, handle_file_list, handle_file_upload, handle_file_upload_chunk,
