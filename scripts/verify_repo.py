@@ -10,10 +10,22 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import tomllib
 from pathlib import Path
 
+try:
+    import tomllib  # Python 3.11+
+except ImportError:
+    tomllib = None
+
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def read_workspace_version(cargo_toml_text: str) -> str:
+    if tomllib is not None:
+        return tomllib.loads(cargo_toml_text)["workspace"]["package"]["version"]
+    m = re.search(r'(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"', cargo_toml_text)
+    assert m, "Could not parse workspace.package.version from app/Cargo.toml"
+    return m.group(1)
 
 
 def main() -> None:
@@ -24,12 +36,16 @@ def main() -> None:
         "app/crates/ctd-core/Cargo.toml",
         "app/src-tauri/Cargo.toml",
     ]:
-        with open(ROOT / rel, "rb") as f:
-            tomllib.load(f)
-        print(f"[OK] TOML parsed: {rel}")
+        raw = (ROOT / rel).read_bytes()
+        if tomllib is not None:
+            tomllib.loads(raw.decode("utf-8"))
+        else:
+            txt = raw.decode("utf-8")
+            assert "[package]" in txt or "[workspace]" in txt, f"Invalid Cargo.toml: {rel}"
+        print(f"[OK] TOML verified: {rel}")
 
     # 2. Cross-file version sync & strict CSP check
-    cargo_ver = tomllib.loads((ROOT / "app/Cargo.toml").read_text("utf-8"))["workspace"]["package"]["version"]
+    cargo_ver = read_workspace_version((ROOT / "app/Cargo.toml").read_text("utf-8"))
     pkg_ver = json.loads((ROOT / "app/package.json").read_text("utf-8"))["version"]
     tauri_cfg = json.loads((ROOT / "app/src-tauri/tauri.conf.json").read_text("utf-8"))
     tauri_ver = tauri_cfg["version"]
