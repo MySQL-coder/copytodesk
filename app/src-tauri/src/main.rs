@@ -1,10 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use base64::Engine;
-use ctd_core::client::{ConnectInfo, ConnectParams, DownloadResult, ScreenshotResult};
+use ctd_core::client::{
+    ConnectInfo, ConnectParams, DownloadResult, PortForwardInfo, ScreenshotResult,
+};
 use ctd_core::discovery::{self, LanDiscoveredPeer};
+use ctd_core::host::ConsentDecision;
 use ctd_core::{clipboard, host, power, HostConfig, HostHandle, HostStatus, RemoteClient};
 use ctd_protocol::{key_mod_flags, MonitorSelectAckPayload, PrivacyAckPayload};
+use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -135,9 +139,32 @@ async fn start_host(
     handle.set_chat_handler(Arc::new(move |msg| {
         let _ = app_chat.emit("host-chat-msg", &msg);
     }));
+    let app_consent = app;
+    handle.set_consent_handler(Arc::new(move |req| {
+        show_main_window(&app_consent);
+        let _ = app_consent.emit("host-consent-request", &req);
+    }));
     let status = handle.status();
     *guard = Some(handle);
     Ok(status)
+}
+
+#[tauri::command]
+async fn host_resolve_consent(
+    state: State<'_, AppState>,
+    req_id: String,
+    decision: String,
+) -> Result<bool, String> {
+    let dec = match decision.as_str() {
+        "allow_full" => ConsentDecision::AllowFull,
+        "allow_view_only" => ConsentDecision::AllowViewOnly,
+        _ => ConsentDecision::Reject,
+    };
+    let guard = state.host.lock().await;
+    if let Some(h) = guard.as_ref() {
+        return Ok(h.resolve_consent(&req_id, dec));
+    }
+    Ok(false)
 }
 
 #[tauri::command]
@@ -338,6 +365,107 @@ async fn remote_save_screenshot(
     .map_err(|e| e.to_string())?
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedProbeInput {
+    key: String,
+    mode: String,
+    target: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedProbeResult {
+    key: String,
+    status: String, // "lan" | "online" | "offline"
+}
+
+async fn probe_single_saved(relay_addr: String, item: SavedProbeInput) -> SavedProbeResult {
+    let target = item.target.trim().to_string();
+    if target.is_empty() {
+        return SavedProbeResult {
+            key: item.key,
+            status: "offline".into(),
+        };
+    }
+    if item.mode == "direct" {
+        let ok = matches!(
+            timeout(
+                Duration::from_millis(450),
+                tokio::net::TcpStream::connect(&target)
+            )
+            .await,
+            Ok(Ok(_))
+        );
+        return SavedProbeResult {
+            key: item.key,
+            status: if ok { "lan".into() } else { "offline".into() },
+        };
+    }
+    if relay_addr.is_empty() {
+        return SavedProbeResult {
+            key: item.key,
+            status: "offline".into(),
+        };
+    }
+    let fut = async {
+        let stream = tokio::net::TcpStream::connect(&relay_addr).await.ok()?;
+        let _ = stream.set_nodelay(true);
+        let mut reader = BufReader::new(stream);
+        reader
+            .get_mut()
+            .write_all(format!("LOOKUP {target}\n").as_bytes())
+            .await
+            .ok()?;
+        let mut line = String::new();
+        reader.read_line(&mut line).await.ok()?;
+        let trimmed = line.trim();
+        let rest = trimmed.strip_prefix("OK LAN")?;
+        for cand in rest.trim().split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if matches!(
+                timeout(
+                    Duration::from_millis(280),
+                    tokio::net::TcpStream::connect(cand)
+                )
+                .await,
+                Ok(Ok(_))
+            ) {
+                return Some("lan".to_string());
+            }
+        }
+        Some("online".to_string())
+    };
+    let status = timeout(Duration::from_millis(1200), fut)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "offline".to_string());
+    SavedProbeResult {
+        key: item.key,
+        status,
+    }
+}
+
+#[tauri::command]
+async fn probe_saved_devices(
+    relay_addr: String,
+    items: Vec<SavedProbeInput>,
+) -> Result<Vec<SavedProbeResult>, String> {
+    let relay_trim = relay_addr.trim().to_string();
+    let mut handles = Vec::new();
+    for item in items.into_iter().take(20) {
+        let r = relay_trim.clone();
+        handles.push(tokio::spawn(async move { probe_single_saved(r, item).await }));
+    }
+    let mut out = Vec::with_capacity(handles.len());
+    for h in handles {
+        if let Ok(res) = h.await {
+            out.push(res);
+        }
+    }
+    Ok(out)
+}
+
 #[tauri::command]
 async fn scan_lan_devices() -> Result<Vec<LanDiscoveredPeer>, String> {
     tokio::task::spawn_blocking(|| discovery::scan_lan_peers(discovery::DISCOVERY_UDP_PORT, 320))
@@ -405,10 +533,52 @@ async fn remote_set_stream_quality(
     state: State<'_, AppState>,
     max_width: u16,
     quality: u8,
+    fps: Option<u8>,
 ) -> Result<(), String> {
     let guard = state.client.read().await;
     let c = guard.as_ref().ok_or_else(|| "Not connected".to_string())?;
-    c.set_stream_quality(max_width, quality)
+    c.set_stream_params(max_width, quality, fps.unwrap_or(0))
+}
+
+#[tauri::command]
+async fn remote_start_tunnel(
+    state: State<'_, AppState>,
+    local_port: u16,
+    target_host: String,
+    target_port: u16,
+) -> Result<PortForwardInfo, String> {
+    let c = state
+        .client
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "Not connected".to_string())?;
+    c.start_port_forward(local_port, &target_host, target_port)
+        .await
+}
+
+#[tauri::command]
+async fn remote_stop_tunnel(state: State<'_, AppState>, local_port: u16) -> Result<bool, String> {
+    let c = state
+        .client
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "Not connected".to_string())?;
+    Ok(c.stop_port_forward(local_port).await)
+}
+
+#[tauri::command]
+async fn remote_list_tunnels(
+    state: State<'_, AppState>,
+) -> Result<Vec<PortForwardInfo>, String> {
+    let c = state
+        .client
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "Not connected".to_string())?;
+    Ok(c.list_port_forwards().await)
 }
 
 #[tauri::command]
@@ -1056,11 +1226,16 @@ fn main() {
             host_status,
             host_kick_viewers,
             host_send_chat,
+            host_resolve_consent,
+            probe_saved_devices,
             scan_lan_devices,
             connect_remote,
             connect_remote_fallback,
             disconnect_remote,
             remote_set_stream_quality,
+            remote_start_tunnel,
+            remote_stop_tunnel,
+            remote_list_tunnels,
             remote_set_audio,
             remote_set_privacy,
             remote_send_chat,

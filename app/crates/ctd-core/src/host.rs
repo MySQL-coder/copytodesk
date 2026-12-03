@@ -13,6 +13,10 @@ use crate::host_files::{
     handle_file_download, handle_file_download_chunk, handle_file_list, handle_file_upload,
     handle_file_upload_chunk, ActiveDownload, ActiveUploads, TempZips,
 };
+use crate::host_tunnel::{
+    cleanup_all_tunnels, handle_tunnel_close, handle_tunnel_data, handle_tunnel_open,
+    new_tunnel_table,
+};
 pub use crate::host_auth::{AuthRateLimiter, MIN_TOKEN_LEN};
 use crate::clipboard;
 use crate::codec::{downsample_rgba_crisp, encode_full_screenshot, CompoundTileEncoder};
@@ -115,6 +119,10 @@ pub struct HostConfig {
     pub lan_discovery: bool,
     #[serde(default = "default_true")]
     pub require_e2ee: bool,
+    #[serde(default)]
+    pub require_consent_for_temp: bool,
+    #[serde(default)]
+    pub allow_tcp_tunnel: bool,
 }
 
 impl Default for HostConfig {
@@ -129,7 +137,7 @@ impl Default for HostConfig {
             device_secret: String::new(),
             device_name: std::env::consts::OS.to_string(),
             relay_addr: Some("38.34.13.214:19901".to_string()),
-            fps: 25,
+            fps: 30,
             jpeg_quality: 72,
             force_synthetic: false,
             file_root: PathBuf::new(),
@@ -142,12 +150,33 @@ impl Default for HostConfig {
             allow_privacy_mode: true,
             lan_discovery: true,
             require_e2ee: true,
+            require_consent_for_temp: false,
+            allow_tcp_tunnel: false,
         }
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsentRequest {
+    pub req_id: String,
+    pub client_name: String,
+    pub source: String,
+    pub requested_view_only: bool,
+    pub timeout_sec: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ConsentDecision {
+    AllowFull,
+    AllowViewOnly,
+    Reject,
+}
+
 pub type PrivacyCallback = Arc<dyn Fn(bool) -> Result<bool, String> + Send + Sync>;
 pub type ChatCallback = Arc<dyn Fn(ChatMessagePayload) + Send + Sync>;
+pub type ConsentCallback = Arc<dyn Fn(ConsentRequest) + Send + Sync>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -200,11 +229,14 @@ struct SharedState {
     privacy_active: AtomicBool,
     privacy_cb: std::sync::RwLock<Option<PrivacyCallback>>,
     chat_cb: std::sync::RwLock<Option<ChatCallback>>,
+    consent_cb: std::sync::RwLock<Option<ConsentCallback>>,
+    pending_consents: std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<ConsentDecision>>>,
     force_keyframe: AtomicBool,
     last_lag_kf_ms: AtomicU64,
     has_captured_frame: AtomicBool,
     stream_max_w: AtomicU32,
     stream_quality: AtomicU8,
+    stream_fps: AtomicU8,
     running: Arc<AtomicBool>,
     cap_thread: std::sync::OnceLock<std::thread::Thread>,
     audio_thread: std::sync::OnceLock<std::thread::Thread>,
@@ -335,6 +367,7 @@ impl HostHandle {
         let state = Arc::new(SharedState {
             stream_max_w: AtomicU32::new(1280),
             stream_quality: AtomicU8::new(cfg.jpeg_quality.clamp(30, 92)),
+            stream_fps: AtomicU8::new(cfg.fps.clamp(5, 60) as u8),
             cfg: cfg.clone(),
             lan_addrs,
             relay_status: std::sync::RwLock::new(initial_relay_status),
@@ -363,6 +396,8 @@ impl HostHandle {
             privacy_active: AtomicBool::new(false),
             privacy_cb: std::sync::RwLock::new(None),
             chat_cb: std::sync::RwLock::new(None),
+            consent_cb: std::sync::RwLock::new(None),
+            pending_consents: std::sync::Mutex::new(HashMap::new()),
             force_keyframe: AtomicBool::new(true),
             last_lag_kf_ms: AtomicU64::new(0),
             has_captured_frame: AtomicBool::new(false),
@@ -405,7 +440,6 @@ impl HostHandle {
             if keep_awake {
                 set_thread_prevent_sleep(true);
             }
-            let interval = Duration::from_millis((1000 / cap_state.cfg.fps.max(1)).max(15) as u64);
             let mut cur_w = init_w;
             let mut cur_h = init_h;
             let mut cur_sw = 0u32;
@@ -512,6 +546,8 @@ impl HostHandle {
                     }
                 }
 
+                let dyn_fps = cap_state.stream_fps.load(Ordering::Relaxed).clamp(5, 60) as u64;
+                let interval = Duration::from_millis((1000 / dyn_fps).max(15));
                 let elapsed = t0.elapsed();
                 if elapsed < interval && cap_state.running.load(Ordering::Relaxed) {
                     std::thread::park_timeout(interval - elapsed);
@@ -654,6 +690,21 @@ impl HostHandle {
         if let Ok(mut g) = self.state.chat_cb.write() {
             *g = Some(cb);
         }
+    }
+
+    pub fn set_consent_handler(&self, cb: ConsentCallback) {
+        if let Ok(mut g) = self.state.consent_cb.write() {
+            *g = Some(cb);
+        }
+    }
+
+    pub fn resolve_consent(&self, req_id: &str, decision: ConsentDecision) -> bool {
+        if let Ok(mut g) = self.state.pending_consents.lock() {
+            if let Some(tx) = g.remove(req_id) {
+                return tx.send(decision).is_ok();
+            }
+        }
+        false
     }
 
     pub fn send_chat(&self, sender: &str, text: &str) {
@@ -887,7 +938,8 @@ async fn relay_loop(state: Arc<SharedState>, relay_addr: String) {
     }
 }
 
-type WriterGuard = Arc<Mutex<(tokio::net::tcp::OwnedWriteHalf, u32, Option<SendCipher>)>>;
+pub(crate) type WriterGuard =
+    Arc<Mutex<(tokio::net::tcp::OwnedWriteHalf, u32, Option<SendCipher>)>>;
 
 async fn handle_client(state: Arc<SharedState>, stream: TcpStream, source: String) {
     if state.auth_limiter.is_locked_out(&source) {
@@ -903,7 +955,7 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream, source: Strin
         return;
     };
 
-    let (mut rx_cipher, tx_cipher, hello, token_view_only) = match first_hdr.msg_type {
+    let (mut rx_cipher, tx_cipher, hello, token_view_only, used_temp_token) = match first_hdr.msg_type {
         MsgType::E2eeInit => {
             let use_v2_kdf = (first_hdr.flags & frame_flags::E2EE_V2_KDF) != 0;
             if state.cfg.require_e2ee && !use_v2_kdf {
@@ -956,20 +1008,21 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream, source: Strin
             let tok_temp = state.cfg.token.trim().to_string();
             let tok_perm = state.cfg.unattended_token.trim().to_string();
             let tok_vo = state.cfg.view_only_token.trim().to_string();
+            // Check unattended permanent password first when both happen to be identical so permanent bypasses consent
             let opened_opt = tokio::task::spawn_blocking(move || {
-                if !tok_temp.is_empty() {
-                    if let Ok((s, r, pt)) = pending_hs.try_open_first_frame(&tok_temp, &h_hdr, &h_ct) {
-                        return Some((s, r, pt, false));
-                    }
-                }
                 if !tok_perm.is_empty() {
                     if let Ok((s, r, pt)) = pending_hs.try_open_first_frame(&tok_perm, &h_hdr, &h_ct) {
-                        return Some((s, r, pt, false));
+                        return Some((s, r, pt, false, false));
+                    }
+                }
+                if !tok_temp.is_empty() {
+                    if let Ok((s, r, pt)) = pending_hs.try_open_first_frame(&tok_temp, &h_hdr, &h_ct) {
+                        return Some((s, r, pt, false, true));
                     }
                 }
                 if !tok_vo.is_empty() {
                     if let Ok((s, r, pt)) = pending_hs.try_open_first_frame(&tok_vo, &h_hdr, &h_ct) {
-                        return Some((s, r, pt, true));
+                        return Some((s, r, pt, true, true));
                     }
                 }
                 None
@@ -978,7 +1031,7 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream, source: Strin
             .ok()
             .flatten();
 
-            let Some((send_c, recv_c, h_pt, e2ee_vo)) = opened_opt else {
+            let Some((send_c, recv_c, h_pt, e2ee_vo, is_temp)) = opened_opt else {
                 state.auth_limiter.record_failure(&source);
                 return;
             };
@@ -997,7 +1050,7 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream, source: Strin
                 };
                 e2ee_vo || legacy_vo
             };
-            (Some(recv_c), Some(send_c), hello, final_vo)
+            (Some(recv_c), Some(send_c), hello, final_vo, is_temp)
         }
         MsgType::Hello => {
             if state.cfg.require_e2ee {
@@ -1011,14 +1064,50 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream, source: Strin
                 state.auth_limiter.record_failure(&source);
                 return;
             };
-            (None, None, hello, vo)
+            let is_perm = !state.cfg.unattended_token.trim().is_empty()
+                && hello.token.trim() == state.cfg.unattended_token.trim();
+            (None, None, hello, vo, !is_perm)
         }
         _ => return,
     };
 
     state.auth_limiter.record_success(&source);
 
-    let is_view_only = token_view_only || hello.request_view_only;
+    let mut is_view_only = token_view_only || hello.request_view_only;
+
+    // v1.3.0 Interactive Host Consent Mode (RustDesk-style popup approval for temporary-password sessions)
+    if state.cfg.require_consent_for_temp && used_temp_token {
+        let cb_opt = state.consent_cb.read().ok().and_then(|g| g.clone());
+        if let Some(cb) = cb_opt {
+            let req_id = format!("c-{:08x}", rand::random::<u32>());
+            let (ctx, crx) = tokio::sync::oneshot::channel();
+            if let Ok(mut map) = state.pending_consents.lock() {
+                map.insert(req_id.clone(), ctx);
+            }
+            cb(ConsentRequest {
+                req_id: req_id.clone(),
+                client_name: hello.client_name.clone(),
+                source: source.clone(),
+                requested_view_only: is_view_only,
+                timeout_sec: 20,
+            });
+            let decision = tokio::time::timeout(Duration::from_secs(20), crx).await;
+            if let Ok(mut map) = state.pending_consents.lock() {
+                map.remove(&req_id);
+            }
+            match decision {
+                Ok(Ok(ConsentDecision::AllowFull)) => {}
+                Ok(Ok(ConsentDecision::AllowViewOnly)) => {
+                    is_view_only = true;
+                }
+                _ => {
+                    tracing::info!(source = %source, client = %hello.client_name, "Host rejected or timed out incoming consent request");
+                    return;
+                }
+            }
+        }
+    }
+
     let can_inject_input = state.cfg.allow_input && !is_view_only;
     let session_id = format!("{:08x}", rand::random::<u32>());
     let is_e2ee = tx_cipher.is_some();
@@ -1043,7 +1132,9 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream, source: Strin
             "arch": std::env::consts::ARCH,
             "e2ee": is_e2ee,
             "audioSupported": state.audio_supported && state.cfg.allow_audio,
-            "privacySupported": state.cfg.allow_privacy_mode && !is_view_only
+            "privacySupported": state.cfg.allow_privacy_mode && !is_view_only,
+            "tunnelSupported": state.cfg.allow_tcp_tunnel && !is_view_only,
+            "inputAllowed": can_inject_input
         }),
         monitors,
         active_monitor: state.active_monitor.load(Ordering::Relaxed),
@@ -1187,6 +1278,7 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream, source: Strin
     let active_uploads: ActiveUploads = Arc::new(std::sync::Mutex::new(HashMap::new()));
     let active_download: ActiveDownload = Arc::new(std::sync::Mutex::new(None));
     let temp_zips: TempZips = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let tunnel_table = new_tunnel_table();
 
     loop {
         let frame_res = tokio::select! {
@@ -1209,6 +1301,9 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream, source: Strin
                     let q = payload[2].clamp(30, 92);
                     state.stream_max_w.store(mw, Ordering::Relaxed);
                     state.stream_quality.store(q, Ordering::Relaxed);
+                    if payload.len() >= 4 && payload[3] >= 5 {
+                        state.stream_fps.store(payload[3].clamp(5, 60), Ordering::Relaxed);
+                    }
                 }
                 state.force_keyframe.store(true, Ordering::Release);
                 state.wake_capturer();
@@ -1557,11 +1652,22 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream, source: Strin
                     }
                 }
             }
+            MsgType::TunnelOpen => {
+                let allowed = state.cfg.allow_tcp_tunnel && !is_view_only;
+                handle_tunnel_open(&tunnel_table, &wr, &payload, allowed).await;
+            }
+            MsgType::TunnelData => {
+                handle_tunnel_data(&tunnel_table, &payload).await;
+            }
+            MsgType::TunnelClose => {
+                handle_tunnel_close(&tunnel_table, &payload).await;
+            }
             _ => {}
         }
     }
 
     push_task.abort();
+    cleanup_all_tunnels(&tunnel_table).await;
     cleanup_active_uploads(&active_uploads);
     cleanup_temp_zips(&temp_zips);
     if session_audio.swap(false, Ordering::AcqRel) {
@@ -1582,7 +1688,7 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream, source: Strin
     }
 }
 
-async fn send_locked(
+pub(crate) async fn send_locked(
     wr: &WriterGuard,
     msg_type: MsgType,
     ch: ChannelId,

@@ -203,7 +203,7 @@
   .dev-card:hover { border-color: var(--primary); background: var(--primary-soft); }
 
   .book-section { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
-  .book-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; font-size: 12.5px; color: var(--text-2); font-weight: 600; }
+  .book-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; font-size: 12.5px; color: var(--text-2); font-weight: 600; }
   .book-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; }
   .book-card {
     border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
@@ -212,6 +212,73 @@
   }
   .book-card:hover { border-color: var(--primary); background: var(--primary-soft); }
   .book-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+
+  /* CrossDesk DeskHub Visual Partner Wall */
+  .group-pills { display: inline-flex; align-items: center; gap: 4px; background: #f1f5f9; padding: 3px; border-radius: 8px; flex-wrap: wrap; }
+  .group-pill {
+    border: none; background: transparent; color: var(--text-2);
+    padding: 4px 10px; border-radius: 6px; font-size: 11.5px; font-weight: 500; cursor: pointer;
+  }
+  .group-pill.active { background: #fff; color: var(--primary); font-weight: 600; box-shadow: 0 1px 3px rgba(0,0,0,.06); }
+  .deskhub-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(236px, 1fr)); gap: 13px; }
+  .deskhub-card {
+    border: 1px solid var(--border); border-radius: 12px; overflow: hidden;
+    background: #fff; display: flex; flex-direction: column; cursor: pointer;
+    transition: transform .14s ease, border-color .14s ease, box-shadow .14s ease;
+  }
+  .deskhub-card:hover {
+    border-color: var(--primary); transform: translateY(-2px);
+    box-shadow: 0 10px 24px rgba(22, 119, 255, 0.12);
+  }
+  .deskhub-thumb {
+    position: relative; height: 112px; background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%);
+    display: flex; align-items: center; justify-content: center; overflow: hidden;
+  }
+  .deskhub-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .deskhub-placeholder {
+    color: rgba(148, 163, 184, 0.55); font-size: 11.5px; display: flex; flex-direction: column; align-items: center; gap: 4px;
+  }
+  .deskhub-status {
+    position: absolute; top: 8px; left: 8px; padding: 2px 8px; border-radius: 999px;
+    font-size: 10.5px; font-weight: 600; background: rgba(15, 23, 42, 0.78); color: #cbd5e1;
+    border: 1px solid rgba(255,255,255,.14); backdrop-filter: blur(4px);
+  }
+  .deskhub-status.lan { background: rgba(5, 150, 105, 0.88); color: #ecfdf5; border-color: rgba(110, 231, 183, 0.45); }
+  .deskhub-status.online { background: rgba(22, 119, 255, 0.88); color: #eff6ff; border-color: rgba(147, 197, 253, 0.45); }
+  .deskhub-status.offline { background: rgba(15, 23, 42, 0.78); color: #94a3b8; }
+  .deskhub-group-tag {
+    position: absolute; top: 8px; right: 8px; padding: 2px 7px; border-radius: 6px;
+    font-size: 10.5px; font-weight: 600; background: rgba(15, 23, 42, 0.72); color: #e2e8f0;
+  }
+  .deskhub-body {
+    padding: 10px 12px; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+
+  /* Telemetry HUD Overlay */
+  .stats-hud-panel {
+    position: absolute; top: 14px; left: 16px; z-index: 47; min-width: 248px;
+    background: rgba(11, 17, 29, 0.88); border: 1px solid rgba(148, 163, 184, 0.26);
+    border-radius: 11px; padding: 10px 13px; color: #e2e8f0; font-size: 11.5px;
+    box-shadow: 0 12px 30px rgba(0,0,0,.5); backdrop-filter: blur(6px);
+    display: none; flex-direction: column; gap: 5px; pointer-events: none;
+  }
+  .stats-hud-row { display: flex; justify-content: space-between; align-items: center; gap: 14px; }
+  .stats-hud-label { color: #94a3b8; }
+  .stats-hud-val { font-family: Consolas, "SF Mono", monospace; font-weight: 600; color: #f8fafc; }
+
+  /* Interactive Host Consent Modal */
+  .consent-backdrop {
+    position: fixed; inset: 0; z-index: 9600; background: rgba(15, 23, 42, 0.62);
+    backdrop-filter: blur(3px); display: none; align-items: center; justify-content: center; padding: 20px;
+  }
+  .consent-dialog {
+    width: 100%; max-width: 440px; background: #fff; border-radius: 16px;
+    border: 1px solid var(--border); padding: 22px 24px;
+    box-shadow: 0 22px 50px rgba(15, 23, 42, 0.28);
+  }
+  .tunnel-form {
+    display: grid; grid-template-columns: 1fr 1.3fr 1fr auto; gap: 10px; align-items: end;
+  }
 
   /* Fullscreen Auto-Hide Floating Bar & Reconnect Banner */
   .fs-hover-tab {
@@ -463,6 +530,7 @@
           <span class="badge blue" id="captureInfoBadge">待启动</span>
           <span class="badge ok" id="ownerInfoBadge" style="display:none">🛡 防抢注已保护</span>
           <span class="badge blue" id="permPwdBadge" style="display:none">🔑 无人值守已开启</span>
+          <span class="badge blue" id="consentModeBadge" style="display:none">🛡 弹窗确认已开启</span>
         </div>
         <div style="display:flex;gap:8px">
           <button id="btnStartHost" class="btn sm">启动被控服务</button>
@@ -550,10 +618,20 @@
 
       <div id="savedBookWrap" class="book-section" style="display:none">
         <div class="book-head">
-          <span>📌 我的伙伴设备簿（点击卡片一键秒连）</span>
-          <button id="btnClearBook" class="btn xs ghost">清空记录</button>
+          <span>📌 我的伙伴设备墙 DeskHub（点击卡片一键秒连）</span>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <div class="group-pills" id="bookGroupBar">
+              <button type="button" class="group-pill active" data-group="all">全部</button>
+              <button type="button" class="group-pill" data-group="work">办公</button>
+              <button type="button" class="group-pill" data-group="home">家里</button>
+              <button type="button" class="group-pill" data-group="server">服务器</button>
+              <button type="button" class="group-pill" data-group="other">其他</button>
+            </div>
+            <button id="btnProbeBook" type="button" class="btn xs ghost">🔄 检测在线</button>
+            <button id="btnClearBook" type="button" class="btn xs ghost">清空记录</button>
+          </div>
         </div>
-        <div id="savedBookGrid" class="book-grid"></div>
+        <div id="savedBookGrid" class="deskhub-grid"></div>
       </div>
       <div id="devCards" class="dev-cards"></div>
     </div>
@@ -578,6 +656,13 @@
         <option value="0:82" style="color:#000">原画 (无缩放)</option>
       </select>
 
+      <select id="viewerFps" class="dark-select" title="动态调整远端抓屏目标帧率 (15 / 30 / 60 FPS)">
+        <option value="15" style="color:#000">15 FPS (省流)</option>
+        <option value="30" selected style="color:#000">30 FPS (标准)</option>
+        <option value="60" style="color:#000">60 FPS (高刷)</option>
+      </select>
+
+      <button id="btnStatsHud" type="button" class="pill-btn" title="展开/收起实时链路性能统计面板">📊 统计</button>
       <button id="btnScaleMode" class="pill-btn" title="切换画面自适应窗口或 1:1 原始像素">🔍 自适应</button>
       <button id="btnAudioToggle" type="button" class="pill-btn" title="实时收听远端桌面系统声音 (IMA-ADPCM 低延迟加密回传)">🔇 声音: 关</button>
       <button id="btnPrivacyToggle" type="button" class="pill-btn" title="开启远端物理显示器防窥隐私屏遮罩（断开远控自动恢复显示）">🕶 隐私屏: 关</button>
@@ -606,6 +691,15 @@
     </div>
 
     <div class="viewer-stage" id="viewerStage">
+      <div id="statsHudPanel" class="stats-hud-panel">
+        <div style="font-weight:700;color:#93c5fd;margin-bottom:2px;font-size:11.5px">📊 实时链路与编解码统计</div>
+        <div class="stats-hud-row"><span class="stats-hud-label">传输通道</span><span class="stats-hud-val" id="statRoute">—</span></div>
+        <div class="stats-hud-row"><span class="stats-hud-label">画幅缩放</span><span class="stats-hud-val" id="statRes">—</span></div>
+        <div class="stats-hud-row"><span class="stats-hud-label">目标/收帧/渲染</span><span class="stats-hud-val" id="statFps">—</span></div>
+        <div class="stats-hud-row"><span class="stats-hud-label">远端编码耗时</span><span class="stats-hud-val" id="statEncode">—</span></div>
+        <div class="stats-hud-row"><span class="stats-hud-label">实时视频码率</span><span class="stats-hud-val" id="statBitrate">—</span></div>
+        <div class="stats-hud-row"><span class="stats-hud-label">网络往返 RTT</span><span class="stats-hud-val" id="statRtt">—</span></div>
+      </div>
       <div id="viewerDropHint" class="viewer-drop-hint">📂 松开鼠标即可将文件或整个文件夹加密直传至远端共享目录</div>
       <div id="viewerTransferPill" class="viewer-transfer-pill">
         <span id="viewerTransferText">准备传输...</span>
@@ -723,8 +817,8 @@
   <section id="tab-ops" class="tab-page">
     <div class="page-head">
       <div>
-        <h1>原生系统剪贴板与白名单运维</h1>
-        <p>直接读写本机与远端操作系统剪贴板（Win32 / macOS pbcopy / Linux Wayland·X11）</p>
+        <h1>原生系统剪贴板、端口隧道与白名单运维</h1>
+        <p>双向读写操作系统剪贴板 · E2EE 多路复用 TCP 端口本地映射 · 白名单诊断命令</p>
       </div>
     </div>
     <div class="two-col">
@@ -755,6 +849,42 @@
           <button id="btnExec" class="btn sm" style="height:42px;flex-shrink:0">执行</button>
         </div>
         <div id="execOut" class="terminal">等待执行命令（默认仅放行 echo / hostname / whoami）...</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <div class="card-title">
+          🔀 E2EE 加密 TCP 端口转发隧道（SSH / 数据库 / 内网 Web 本地映射）
+          <span class="badge blue" id="tunnelSupportBadge">连接后可用</span>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button type="button" class="btn xs ghost tun-preset-btn" data-preset="2222:127.0.0.1:22">SSH 2222→22</button>
+          <button type="button" class="btn xs ghost tun-preset-btn" data-preset="13306:127.0.0.1:3306">MySQL 13306→3306</button>
+          <button type="button" class="btn xs ghost tun-preset-btn" data-preset="15432:127.0.0.1:5432">PG 15432→5432</button>
+          <button type="button" class="btn xs ghost tun-preset-btn" data-preset="18080:127.0.0.1:8080">Web 18080→8080</button>
+        </div>
+      </div>
+      <div style="font-size:12px;color:var(--muted);margin-bottom:12px">
+        复用当前 ChaCha20-Poly1305 端到端加密远控通道，将远端主机或远端内网 TCP 端口映射至本机回环地址 127.0.0.1（需被控端在高级设置开启端口隧道权限）。
+      </div>
+      <div class="tunnel-form">
+        <div class="field">
+          <label>本机监听端口 (127.0.0.1)</label>
+          <input id="tunLocalPort" class="input" type="number" min="1024" max="65535" value="18080" />
+        </div>
+        <div class="field">
+          <label>远端目标主机 / 内网 IP</label>
+          <input id="tunTargetHost" class="input" value="127.0.0.1" placeholder="例如 127.0.0.1 或 192.168.1.50" />
+        </div>
+        <div class="field">
+          <label>远端目标端口</label>
+          <input id="tunTargetPort" class="input" type="number" min="1" max="65535" value="8080" />
+        </div>
+        <button id="btnAddTunnel" type="button" class="btn">+ 开启加密转发</button>
+      </div>
+      <div id="tunnelList" class="file-list">
+        <div style="color:var(--muted);font-size:12.5px;padding:8px 0">当前暂无活动的本地端口转发隧道</div>
       </div>
     </div>
   </section>
@@ -844,6 +974,14 @@
           <span>允许远程键鼠控制 (Win32 / macOS CoreGraphics / Linux XTest)</span>
         </label>
         <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
+          <input type="checkbox" id="hostRequireConsent" style="width:16px;height:16px" />
+          <span>临时密码连入时需本机弹窗手动同意（固定无人值守密码免确认直连）</span>
+        </label>
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
+          <input type="checkbox" id="hostAllowTunnel" style="width:16px;height:16px" />
+          <span>允许远控端开启 E2EE 加密 TCP 端口转发隧道（SSH / 数据库 / 内网 Web 跳板）</span>
+        </label>
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
           <input type="checkbox" id="hostExec" style="width:16px;height:16px" />
           <span>允许受控白名单命令 (echo / hostname / whoami)</span>
         </label>
@@ -863,6 +1001,24 @@
     </div>
   </section>
 </main>
+
+<div id="consentModal" class="consent-backdrop">
+  <div class="consent-dialog">
+    <div style="display:flex;align-items:center;gap:8px;font-size:16px;font-weight:700;color:var(--text);margin-bottom:10px">
+      <span>🛡 收到新的远程连接确认请求</span>
+    </div>
+    <div id="consentClientText" style="font-size:13.5px;font-weight:600;color:var(--primary);margin-bottom:6px">请求方：—</div>
+    <div id="consentSourceText" style="font-size:12.5px;color:var(--text-2);line-height:1.5;margin-bottom:10px">来源信息：—</div>
+    <div id="consentCountdown" style="font-size:12px;color:#d97706;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:8px 10px;margin-bottom:16px">
+      请在 20 秒内确认，超时将自动拒绝本次临时密码连入
+    </div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap">
+      <button id="btnConsentReject" type="button" class="btn sm danger">✕ 拒绝连接</button>
+      <button id="btnConsentViewOnly" type="button" class="btn sm ghost">👁 仅允许观看</button>
+      <button id="btnConsentFull" type="button" class="btn sm ok">✓ 允许控制</button>
+    </div>
+  </div>
+</div>
 
 <div id="toastWrap" class="toast-wrap"></div>
 

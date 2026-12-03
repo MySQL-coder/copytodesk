@@ -518,7 +518,7 @@ async def handle_http(reader: asyncio.StreamReader, writer: asyncio.StreamWriter
                 ]
                 writer.write(http_response("200 OK", "application/json", json.dumps({"devices": devs, "privacyProtected": False}).encode("utf-8")))
         elif method == "GET" and path == "/api/health":
-            out = {"status": "ok", "version": "1.2.1", "privacyProtected": not ALLOW_PUBLIC_LIST, "onlineHosts": len(hosts), "ownedDevices": len(device_owners), **stats}
+            out = {"status": "ok", "version": "1.3.0", "privacyProtected": not ALLOW_PUBLIC_LIST, "onlineHosts": len(hosts), "ownedDevices": len(device_owners), **stats}
             writer.write(http_response("200 OK", "application/json", json.dumps(out).encode("utf-8")))
         elif method == "POST" and path.startswith("/api/"):
             # Browser mode is retired: hosts require E2EE, and proxying here meant the relay
@@ -553,8 +553,8 @@ async def main():
 
     relay_srv = await asyncio.start_server(handle_relay_client, args.bind, args.relay_port)
     http_srv = await asyncio.start_server(lambda r, w: handle_http(r, w, args.relay_port), args.bind, args.http_port)
-    print(f"[SignalingRelay-Py v1.2.1] TCP Relay listening on {args.bind}:{args.relay_port} (privacy={not ALLOW_PUBLIC_LIST})", flush=True)
-    print(f"[SignalingRelay-Py v1.2.1] HTTP Web Viewer listening on http://{args.bind}:{args.http_port}", flush=True)
+    print(f"[SignalingRelay-Py v1.3.0] TCP Relay listening on {args.bind}:{args.relay_port} (privacy={not ALLOW_PUBLIC_LIST})", flush=True)
+    print(f"[SignalingRelay-Py v1.3.0] HTTP Web Viewer listening on http://{args.bind}:{args.http_port}", flush=True)
     async with relay_srv, http_srv:
         await asyncio.gather(relay_srv.serve_forever(), http_srv.serve_forever())
 

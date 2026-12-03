@@ -151,10 +151,11 @@ window.addEventListener('DOMContentLoaded', () => {
   let remoteAudioSupported = false;
   let privacyActive = false;
   let remotePrivacySupported = false;
+  let remoteTunnelSupported = false;
   let lockOnDisconnect = false;
   let sessionViewOnly = false;
   let unreadViewerChats = 0;
-  let currentAppVersion = '1.2.1';
+  let currentAppVersion = '1.3.0';
   let latestReleaseUrl = 'https://github.com/MySQL-coder/copytodesk/releases';
   let audioCtx = null;
   let audioRecordDest = null;
@@ -165,6 +166,10 @@ window.addEventListener('DOMContentLoaded', () => {
   let recWriteChain = Promise.resolve();
   let recSavedPath = '';
   let savedDevices = [];
+  let activeBookGroup = 'all';
+  const savedStatusMap = new Map();
+  let activeSessionBookKey = '';
+  let initialThumbCaptured = false;
   let editingBookKey = null;
   let renamingFilePath = null;
   let transferActive = false;
@@ -178,12 +183,20 @@ window.addEventListener('DOMContentLoaded', () => {
   let streamH = 720;
   let lastMoveSent = 0;
   let cursorHideTimer = null;
+  let statsHudOpen = false;
+  let currentRouteDesc = '未连接';
+  let activeConsentReq = null;
+  const consentQueue = [];
+  let consentTimer = null;
 
   // Rolling 1s HUD telemetry
   let secFrames = 0;
+  let secRenderedFrames = 0;
   let secBytes = 0;
   let curFps = 0;
+  let curRenderFps = 0;
   let curKbps = 0;
+  let lastEncodeMs = 0;
   let lastRttMs = 0;
   let losslessState = false;
 
@@ -191,6 +204,22 @@ window.addEventListener('DOMContentLoaded', () => {
 
   const cvs = $('screen');
   const ctx = cvs.getContext('2d');
+  const thumbCanvas = document.createElement('canvas');
+  thumbCanvas.width = 240;
+  thumbCanvas.height = 135;
+  const thumbCtx = thumbCanvas.getContext('2d');
+
+  const BOOK_GROUP_LABELS = {
+    work: '办公',
+    home: '家里',
+    server: '服务器',
+    other: '其他',
+  };
+
+  function currentTargetFps() {
+    const v = Number($('viewerFps').value) || 30;
+    return Math.max(5, Math.min(60, v));
+  }
 
   function formatDeviceCode(raw) {
     const s = String(raw || '').replace(/\s+/g, '');
@@ -201,6 +230,19 @@ window.addEventListener('DOMContentLoaded', () => {
   function updatePermBadge() {
     const hasPerm = Boolean($('hostPermPwd').value.trim());
     $('permPwdBadge').style.display = hasPerm ? 'inline-flex' : 'none';
+    $('consentModeBadge').style.display = $('hostRequireConsent').checked ? 'inline-flex' : 'none';
+  }
+
+  function updateStatsHudPanel() {
+    if (!statsHudOpen) return;
+    $('statRoute').textContent = connected ? currentRouteDesc : '未连接';
+    const refTag = losslessState ? ' (静止无损✓)' : '';
+    $('statRes').textContent = connected ? `${origW}×${origH} → ${streamW}×${streamH}${refTag}` : '—';
+    $('statFps').textContent = connected ? `${currentTargetFps()} / ${curFps} / ${curRenderFps} FPS` : '—';
+    $('statEncode').textContent = (connected && lastEncodeMs > 0) ? `${lastEncodeMs.toFixed(2)} ms` : '—';
+    const mbps = (curKbps * 8) / 1000;
+    $('statBitrate').textContent = connected ? `${curKbps.toFixed(0)} KB/s (${mbps.toFixed(2)} Mbps)` : '—';
+    $('statRtt').textContent = (connected && lastRttMs > 0) ? `${lastRttMs.toFixed(1)} ms` : '测算中...';
   }
 
   function updateHud() {
@@ -208,6 +250,7 @@ window.addEventListener('DOMContentLoaded', () => {
     const rttPart = lastRttMs > 0 ? ` · ${lastRttMs.toFixed(1)}ms` : '';
     const refPart = losslessState ? ' · 无损✓' : '';
     $('hud').textContent = `${streamW}×${streamH} · ${curFps} FPS · ${curKbps.toFixed(0)} KB/s${rttPart}${refPart}`;
+    updateStatsHudPanel();
   }
 
   function updateScrollDirBtn() {
@@ -215,6 +258,57 @@ window.addEventListener('DOMContentLoaded', () => {
     if (!btn) return;
     btn.classList.toggle('active', invertScroll);
     btn.textContent = invertScroll ? '⇅ 滚轮反向' : '⇅ 滚轮正向';
+  }
+
+  function captureActiveSessionThumbnail() {
+    if (!activeSessionBookKey || cvs.width < 16 || cvs.height < 16) return;
+    const item = savedDevices.find((x) => x.key === activeSessionBookKey);
+    if (!item) return;
+    try {
+      thumbCtx.drawImage(cvs, 0, 0, thumbCanvas.width, thumbCanvas.height);
+      const dataUrl = thumbCanvas.toDataURL('image/jpeg', 0.62);
+      if (dataUrl && dataUrl.startsWith('data:image/jpeg') && dataUrl.length < 36000) {
+        item.thumb = dataUrl;
+        saveSettings();
+        renderSavedBook();
+      }
+    } catch {
+      // ignore canvas taint or encode errors
+    }
+  }
+
+  async function probeSavedBook(silent = false) {
+    if (!isTauri || !invoke || !Array.isArray(savedDevices) || savedDevices.length === 0) return;
+    const btn = $('btnProbeBook');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '🔄 检测中...';
+    }
+    try {
+      const relayAddr = $('hostRelay').value.trim() || '38.34.13.214:19901';
+      const items = savedDevices.map((x) => ({
+        key: x.key,
+        mode: x.mode,
+        target: x.target,
+      }));
+      const results = await invoke('probe_saved_devices', { relayAddr, items });
+      let onlineTotal = 0;
+      for (const r of results || []) {
+        savedStatusMap.set(r.key, r.status);
+        if (r.status === 'lan' || r.status === 'online') onlineTotal++;
+      }
+      renderSavedBook();
+      if (!silent) {
+        toast(`伙伴在线检测完成：${onlineTotal} / ${savedDevices.length} 台在线`, onlineTotal > 0 ? 'ok' : '');
+      }
+    } catch (e) {
+      if (!silent) toast('伙伴在线检测失败: ' + e, 'err');
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = '🔄 检测在线';
+      }
+    }
   }
 
   function renderSavedBook() {
@@ -229,37 +323,132 @@ window.addEventListener('DOMContentLoaded', () => {
     wrap.style.display = 'block';
     grid.innerHTML = '';
 
-    for (const item of savedDevices) {
+    document.querySelectorAll('#bookGroupBar .group-pill').forEach((p) => {
+      p.classList.toggle('active', p.dataset.group === activeBookGroup);
+    });
+
+    const visibleList = savedDevices.filter((it) => {
+      const grp = it.group || 'other';
+      return activeBookGroup === 'all' || grp === activeBookGroup;
+    });
+
+    if (visibleList.length === 0) {
+      const empty = document.createElement('div');
+      empty.style.color = 'var(--muted)';
+      empty.style.fontSize = '12.5px';
+      empty.style.padding = '10px 4px';
+      empty.textContent = '当前分组下暂无伙伴设备（点击上方「全部」查看所有设备）';
+      grid.appendChild(empty);
+      return;
+    }
+
+    for (const item of visibleList) {
       const card = document.createElement('div');
-      card.className = 'book-card';
+      card.className = 'deskhub-card';
+
+      const thumbBox = document.createElement('div');
+      thumbBox.className = 'deskhub-thumb';
+      if (item.thumb && String(item.thumb).startsWith('data:image/')) {
+        const img = document.createElement('img');
+        img.src = item.thumb;
+        img.alt = 'Partner thumbnail';
+        thumbBox.appendChild(img);
+      } else {
+        const ph = document.createElement('div');
+        ph.className = 'deskhub-placeholder';
+        const icon = document.createElement('div');
+        icon.style.fontSize = '22px';
+        icon.textContent = '🖥';
+        const hint = document.createElement('div');
+        hint.textContent = '连接后自动生成桌面预览';
+        ph.appendChild(icon);
+        ph.appendChild(hint);
+        thumbBox.appendChild(ph);
+      }
+
+      const st = savedStatusMap.get(item.key) || '';
+      const stPill = document.createElement('span');
+      stPill.className = 'deskhub-status' + (st ? ' ' + st : '');
+      if (st === 'lan') stPill.textContent = '⚡ 局域网直连可达';
+      else if (st === 'online') stPill.textContent = '🟢 中继在线';
+      else if (st === 'offline') stPill.textContent = '⚪ 离线';
+      else stPill.textContent = '⏳ 待检测';
+      thumbBox.appendChild(stPill);
+
+      const grpKey = item.group && BOOK_GROUP_LABELS[item.group] ? item.group : 'other';
+      const grpTag = document.createElement('span');
+      grpTag.className = 'deskhub-group-tag';
+      grpTag.textContent = BOOK_GROUP_LABELS[grpKey];
+      thumbBox.appendChild(grpTag);
+
+      const body = document.createElement('div');
+      body.className = 'deskhub-body';
 
       const left = document.createElement('div');
       left.style.minWidth = '0';
       left.style.flex = '1';
 
       if (editingBookKey === item.key) {
+        const editWrap = document.createElement('div');
+        editWrap.style.display = 'flex';
+        editWrap.style.flexDirection = 'column';
+        editWrap.style.gap = '6px';
+        editWrap.addEventListener('click', (e) => e.stopPropagation());
+
         const inp = document.createElement('input');
         inp.className = 'input';
         inp.style.height = '28px';
-        inp.style.fontSize = '12.5px';
+        inp.style.fontSize = '12px';
         inp.value = item.alias || '';
-        inp.placeholder = '输入设备备注名（回车保存）';
-        inp.addEventListener('click', (e) => e.stopPropagation());
-        const commitAlias = () => {
+        inp.placeholder = '输入设备备注名';
+
+        const row2 = document.createElement('div');
+        row2.style.display = 'flex';
+        row2.style.gap = '6px';
+
+        const grpSel = document.createElement('select');
+        grpSel.className = 'input';
+        grpSel.style.height = '26px';
+        grpSel.style.fontSize = '11.5px';
+        grpSel.style.padding = '0 6px';
+        for (const [val, label] of Object.entries(BOOK_GROUP_LABELS)) {
+          const opt = document.createElement('option');
+          opt.value = val;
+          opt.textContent = `分组：${label}`;
+          if (val === grpKey) opt.selected = true;
+          grpSel.appendChild(opt);
+        }
+
+        const saveBtn = document.createElement('button');
+        saveBtn.type = 'button';
+        saveBtn.className = 'btn xs';
+        saveBtn.textContent = '保存';
+
+        const commitEdit = () => {
           item.alias = inp.value.trim();
+          item.group = grpSel.value || 'other';
           editingBookKey = null;
           saveSettings();
           renderSavedBook();
         };
+
+        saveBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          commitEdit();
+        });
         inp.addEventListener('keydown', (e) => {
-          if (e.key === 'Enter') commitAlias();
+          if (e.key === 'Enter') commitEdit();
           if (e.key === 'Escape') {
             editingBookKey = null;
             renderSavedBook();
           }
         });
-        inp.addEventListener('blur', commitAlias);
-        left.appendChild(inp);
+
+        row2.appendChild(grpSel);
+        row2.appendChild(saveBtn);
+        editWrap.appendChild(inp);
+        editWrap.appendChild(row2);
+        left.appendChild(editWrap);
         setTimeout(() => inp.focus(), 10);
       } else {
         const title = document.createElement('div');
@@ -274,6 +463,7 @@ window.addEventListener('DOMContentLoaded', () => {
         const sub = document.createElement('div');
         sub.style.fontSize = '11px';
         sub.style.color = 'var(--muted)';
+        sub.style.marginTop = '2px';
         const modeTag = item.mode === 'relay' ? '🌐 设备码' : '⚡ 直连';
         const pwdTag = item.token ? ' · 已存密' : '';
         sub.textContent = `${modeTag}${pwdTag}`;
@@ -290,11 +480,11 @@ window.addEventListener('DOMContentLoaded', () => {
       editBtn.className = 'icon-btn';
       editBtn.style.width = '26px';
       editBtn.style.height = '26px';
-      editBtn.title = '修改备注名';
+      editBtn.title = '修改备注与分组';
       editBtn.textContent = '✎';
       editBtn.addEventListener('click', (e) => {
         e.stopPropagation();
-        editingBookKey = item.key;
+        editingBookKey = editingBookKey === item.key ? null : item.key;
         renderSavedBook();
       });
 
@@ -308,14 +498,19 @@ window.addEventListener('DOMContentLoaded', () => {
       delBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         savedDevices = savedDevices.filter((x) => x.key !== item.key);
+        savedStatusMap.delete(item.key);
         saveSettings();
         renderSavedBook();
       });
 
       actions.appendChild(editBtn);
       actions.appendChild(delBtn);
-      card.appendChild(left);
-      card.appendChild(actions);
+      body.appendChild(left);
+      if (editingBookKey !== item.key) {
+        body.appendChild(actions);
+      }
+      card.appendChild(thumbBox);
+      card.appendChild(body);
 
       card.addEventListener('click', () => {
         if (editingBookKey === item.key) return;
@@ -336,9 +531,9 @@ window.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  function recordSavedDevice(mode, target, token, remoteOsHint) {
+  function recordSavedDevice(mode, target, token, remoteOsHint, routeHint = '') {
     const cleanTarget = String(target || '').trim();
-    if (!cleanTarget) return;
+    if (!cleanTarget) return '';
     const key = `${mode}:${cleanTarget}`;
     const existing = savedDevices.find((x) => x.key === key);
     const keepPwd = $('connSavePwd').checked;
@@ -347,12 +542,20 @@ window.addEventListener('DOMContentLoaded', () => {
       mode,
       target: cleanTarget,
       alias: existing && existing.alias ? existing.alias : (remoteOsHint ? `${remoteOsHint.toUpperCase()} 设备` : ''),
+      group: existing && existing.group ? existing.group : 'other',
+      thumb: existing && existing.thumb ? existing.thumb : '',
       token: keepPwd ? token : '',
       updatedAt: Date.now(),
     };
+    if (routeHint === 'lan-p2p' || mode === 'direct') {
+      savedStatusMap.set(key, 'lan');
+    } else if (routeHint) {
+      savedStatusMap.set(key, 'online');
+    }
     savedDevices = [entry, ...savedDevices.filter((x) => x.key !== key)].slice(0, 12);
     saveSettings();
     renderSavedBook();
+    return key;
   }
   function updateKeyMapBtn() {
     const btn = $('btnKeyMap');
@@ -372,11 +575,19 @@ window.addEventListener('DOMContentLoaded', () => {
   setInterval(() => {
     if (!connected || !isTauri) return;
     curFps = secFrames;
+    curRenderFps = secRenderedFrames;
     curKbps = secBytes / 1024;
     secFrames = 0;
+    secRenderedFrames = 0;
     secBytes = 0;
     updateHud();
   }, 1000);
+
+  setInterval(() => {
+    if (connected && isTauri) {
+      captureActiveSessionThumbnail();
+    }
+  }, 8000);
 
   // Auto Adaptive Bitrate Controller (runs every 4s when viewerQuality == 'auto')
   setInterval(() => {
@@ -393,7 +604,7 @@ window.addEventListener('DOMContentLoaded', () => {
     if (nextTier !== autoTier) {
       autoTier = nextTier;
       const [mw, q] = nextTier.split(':').map(Number);
-      invoke('remote_set_stream_quality', { maxWidth: mw, quality: q }).catch(() => {});
+      invoke('remote_set_stream_quality', { maxWidth: mw, quality: q, fps: currentTargetFps() }).catch(() => {});
       log(`智能码率自适应调整: RTT=${lastRttMs.toFixed(1)}ms -> ${mw}p Q=${q}`);
     }
   }, 4000);
@@ -419,6 +630,8 @@ window.addEventListener('DOMContentLoaded', () => {
         hostAllowPrivacy: $('hostAllowPrivacy').checked,
         hostLanDiscovery: $('hostLanDiscovery').checked,
         hostAllowInput: $('hostAllowInput').checked,
+        hostRequireConsent: $('hostRequireConsent').checked,
+        hostAllowTunnel: $('hostAllowTunnel').checked,
         hostExec: $('hostExec').checked,
         connMode,
         connDirect: $('connDirect').value,
@@ -427,6 +640,7 @@ window.addEventListener('DOMContentLoaded', () => {
         connSavePwd: $('connSavePwd').checked,
         connViewOnly: $('connViewOnly').checked,
         viewerQuality: $('viewerQuality').value,
+        viewerFps: $('viewerFps').value,
         invertScroll,
         savedDevices,
       };
@@ -468,6 +682,8 @@ window.addEventListener('DOMContentLoaded', () => {
         if (typeof d.hostAllowPrivacy === 'boolean') $('hostAllowPrivacy').checked = d.hostAllowPrivacy;
         if (typeof d.hostLanDiscovery === 'boolean') $('hostLanDiscovery').checked = d.hostLanDiscovery;
         if (typeof d.hostAllowInput === 'boolean') $('hostAllowInput').checked = d.hostAllowInput;
+        if (typeof d.hostRequireConsent === 'boolean') $('hostRequireConsent').checked = d.hostRequireConsent;
+        if (typeof d.hostAllowTunnel === 'boolean') $('hostAllowTunnel').checked = d.hostAllowTunnel;
         if (typeof d.hostExec === 'boolean') $('hostExec').checked = d.hostExec;
         if (typeof d.connDirect === 'string') $('connDirect').value = d.connDirect;
         if (typeof d.connDevId === 'string') $('connDevId').value = d.connDevId;
@@ -479,6 +695,9 @@ window.addEventListener('DOMContentLoaded', () => {
         }
         if (typeof d.connViewOnly === 'boolean') $('connViewOnly').checked = d.connViewOnly;
         if (typeof d.viewerQuality === 'string') $('viewerQuality').value = d.viewerQuality;
+        if (typeof d.viewerFps === 'string' && ['15', '30', '60'].includes(d.viewerFps)) {
+          $('viewerFps').value = d.viewerFps;
+        }
         if (typeof d.invertScroll === 'boolean') invertScroll = d.invertScroll;
         if (Array.isArray(d.savedDevices)) savedDevices = d.savedDevices;
         if (d.connMode === 'direct' || d.connMode === 'relay') connMode = d.connMode;
@@ -536,6 +755,9 @@ window.addEventListener('DOMContentLoaded', () => {
     if (name === 'files' && connected) {
       refreshRemoteDir().catch(() => {});
     }
+    if (name === 'ops' && connected) {
+      refreshTunnelList().catch(() => {});
+    }
   }
 
   document.querySelectorAll('.nav-item').forEach((b) => {
@@ -549,6 +771,16 @@ window.addEventListener('DOMContentLoaded', () => {
       applyConnMode(b.dataset.connmode);
       saveSettings();
     });
+  });
+
+  document.querySelectorAll('#bookGroupBar .group-pill').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      activeBookGroup = btn.dataset.group || 'all';
+      renderSavedBook();
+    });
+  });
+  $('btnProbeBook').addEventListener('click', () => {
+    probeSavedBook(false);
   });
 
   function currentQuality() {
@@ -572,12 +804,33 @@ window.addEventListener('DOMContentLoaded', () => {
     saveSettings();
     if (connected && isTauri && invoke) {
       const { maxWidth, quality } = currentQuality();
-      invoke('remote_set_stream_quality', { maxWidth, quality }).catch(() => {});
+      invoke('remote_set_stream_quality', { maxWidth, quality, fps: currentTargetFps() }).catch(() => {});
       toast($('viewerQuality').value === 'auto' ? '已启用智能网络自适应画质' : '已切换画质并请求关键帧');
     }
   });
 
-  for (const id of ['hostRequireE2ee', 'hostPreventSleep', 'hostAutoStart', 'hostAutoClipSync', 'hostAllowAudio', 'hostAllowPrivacy', 'hostLanDiscovery', 'hostAllowInput', 'hostExec', 'connSavePwd', 'connViewOnly']) {
+  $('viewerFps').addEventListener('change', () => {
+    saveSettings();
+    const fps = currentTargetFps();
+    updateStatsHudPanel();
+    if (connected && isTauri && invoke) {
+      const { maxWidth, quality } = currentQuality();
+      invoke('remote_set_stream_quality', { maxWidth, quality, fps }).catch(() => {});
+      toast(`已切换目标推流帧率为 ${fps} FPS`, 'ok');
+      log(`动态调整远端抓屏目标帧率: ${fps} FPS`);
+    }
+    cvs.focus();
+  });
+
+  $('btnStatsHud').addEventListener('click', () => {
+    statsHudOpen = !statsHudOpen;
+    $('btnStatsHud').classList.toggle('active', statsHudOpen);
+    $('statsHudPanel').style.display = statsHudOpen ? 'flex' : 'none';
+    updateStatsHudPanel();
+    cvs.focus();
+  });
+
+  for (const id of ['hostRequireE2ee', 'hostPreventSleep', 'hostAutoStart', 'hostAutoClipSync', 'hostAllowAudio', 'hostAllowPrivacy', 'hostLanDiscovery', 'hostAllowInput', 'hostRequireConsent', 'hostAllowTunnel', 'hostExec', 'connSavePwd', 'connViewOnly']) {
     $(id).addEventListener('change', saveSettings);
   }
   $('hostOsAutoStart').addEventListener('change', async () => {
@@ -916,7 +1169,7 @@ window.addEventListener('DOMContentLoaded', () => {
           deviceSecret,
           deviceName: `CopyToDesk-${localOs}`,
           relayAddr: relayVal ? relayVal : null,
-          fps: 25,
+          fps: currentTargetFps(),
           jpegQuality: 72,
           forceSynthetic: false,
           fileRoot: $('hostFileRoot').value.trim(),
@@ -929,6 +1182,8 @@ window.addEventListener('DOMContentLoaded', () => {
           allowPrivacyMode: $('hostAllowPrivacy').checked,
           lanDiscovery: $('hostLanDiscovery').checked,
           requireE2ee: $('hostRequireE2ee').checked,
+          requireConsentForTemp: $('hostRequireConsent').checked,
+          allowTcpTunnel: $('hostAllowTunnel').checked,
         },
       });
       hostRunning = true;
@@ -1122,6 +1377,13 @@ window.addEventListener('DOMContentLoaded', () => {
           }
         }
       }
+      secRenderedFrames++;
+      if (!initialThumbCaptured && activeSessionBookKey) {
+        initialThumbCaptured = true;
+        setTimeout(() => {
+          if (connected) captureActiveSessionThumbnail();
+        }, 250);
+      }
       updateHud();
     }).catch(() => {});
   }
@@ -1143,6 +1405,10 @@ window.addEventListener('DOMContentLoaded', () => {
     const screenW = view.getUint16(13, true);
     const screenH = view.getUint16(15, true);
     const count = view.getUint16(19, true);
+    const encodeUs = view.getUint32(21, true);
+    if (encodeUs > 0) {
+      lastEncodeMs = encodeUs / 1000;
+    }
     const isKeyFrame = (hdrFlags & 1) !== 0;
     const hasLossless = (hdrFlags & 2) !== 0;
     const byteLen = u8.byteLength - 1;
@@ -1316,6 +1582,9 @@ window.addEventListener('DOMContentLoaded', () => {
   }
 
   function handleTilePushEvent(ev) {
+    if (typeof ev.encodeUs === 'number' && ev.encodeUs > 0) {
+      lastEncodeMs = ev.encodeUs / 1000;
+    }
     enqueueTileBatchRender(
       ev.screenW,
       ev.screenH,
@@ -1341,6 +1610,21 @@ window.addEventListener('DOMContentLoaded', () => {
 
   window.addEventListener('blur', releaseAllRemoteModifiers);
 
+  function updateTunnelSupportUi() {
+    const badge = $('tunnelSupportBadge');
+    if (!badge) return;
+    if (!connected) {
+      badge.className = 'badge blue';
+      badge.textContent = '连接后可用';
+    } else if (remoteTunnelSupported) {
+      badge.className = 'badge ok';
+      badge.textContent = '✅ 远端已开启隧道权限';
+    } else {
+      badge.className = 'badge err';
+      badge.textContent = '⚠ 远端未开启端口隧道权限';
+    }
+  }
+
   function applyConnectedInfo(info) {
     const ack = info.ack;
     origW = ack.width;
@@ -1350,6 +1634,7 @@ window.addEventListener('DOMContentLoaded', () => {
     remoteOs = (ack.codecProbe && ack.codecProbe.os) ? String(ack.codecProbe.os) : '';
     remoteAudioSupported = Boolean(ack.codecProbe && ack.codecProbe.audioSupported);
     remotePrivacySupported = Boolean(ack.codecProbe && ack.codecProbe.privacySupported);
+    remoteTunnelSupported = Boolean(ack.codecProbe && ack.codecProbe.tunnelSupported);
     sessionViewOnly = Boolean(ack.viewOnly);
 
     populateMonitorSelect(ack.monitors || [], ack.activeMonitor || 0);
@@ -1361,16 +1646,22 @@ window.addEventListener('DOMContentLoaded', () => {
     $('viewOnlyBadge').style.display = sessionViewOnly ? 'inline-block' : 'none';
     const rb = $('routeBadge');
     rb.style.display = 'inline-block';
+    const e2eePrefix = info.encrypted ? 'E2EE ' : '';
     if (info.route === 'lan-p2p') {
       rb.textContent = `⚡ 局域网直连 (${info.endpoint})`;
       rb.style.color = '#86efac';
+      currentRouteDesc = `${e2eePrefix}LAN P2P (${info.endpoint})`;
     } else if (info.route === 'relay') {
       rb.textContent = '🌐 公网中继穿透';
       rb.style.color = '#93c5fd';
+      currentRouteDesc = `${e2eePrefix}Relay 中继穿透`;
     } else {
       rb.textContent = `⚡ 直连 (${info.endpoint})`;
       rb.style.color = '#86efac';
+      currentRouteDesc = `${e2eePrefix}Direct (${info.endpoint})`;
     }
+    updateTunnelSupportUi();
+    updateStatsHudPanel();
   }
 
   async function handleUnexpectedDisconnect(reason) {
@@ -1389,7 +1680,12 @@ window.addEventListener('DOMContentLoaded', () => {
       if (!reconnecting || reconnToken !== myReconn) return;
       try {
         const { maxWidth, quality } = currentQuality();
-        const params = { ...lastConnectParams, initialMaxWidth: maxWidth, initialQuality: quality };
+        const params = {
+          ...lastConnectParams,
+          initialMaxWidth: maxWidth,
+          initialQuality: quality,
+          initialFps: currentTargetFps(),
+        };
         const frameChannel = createFrameStreamChannel();
         const audioChannel = createAudioStreamChannel();
         const info = (frameChannel && audioChannel)
@@ -1403,6 +1699,7 @@ window.addEventListener('DOMContentLoaded', () => {
         if (privacyActive && remotePrivacySupported) {
           invoke('remote_set_privacy', { enabled: true }).catch(() => {});
         }
+        refreshTunnelList().catch(() => {});
         reconnecting = false;
         $('reconnBanner').style.display = 'none';
         log(`自动重连成功 [${info.route} -> ${info.endpoint}]`);
@@ -1439,7 +1736,7 @@ window.addEventListener('DOMContentLoaded', () => {
     isTauri = Boolean(invoke);
     saveSettings();
     $('btnConnect').disabled = true;
-    $('btnConnect').textContent = '密钥协商中...';
+    $('btnConnect').textContent = '密钥协商 / 等待确认...';
     try {
       autoTier = '1280:68';
       const { maxWidth, quality } = currentQuality();
@@ -1467,6 +1764,7 @@ window.addEventListener('DOMContentLoaded', () => {
           clientName: `CopyToDesk-${localOs}`,
           initialMaxWidth: maxWidth,
           initialQuality: quality,
+          initialFps: currentTargetFps(),
           requestViewOnly: $('connViewOnly').checked,
         };
         const frameChannel = createFrameStreamChannel();
@@ -1477,21 +1775,30 @@ window.addEventListener('DOMContentLoaded', () => {
         lastConnectParams = params;
         audioEnabled = false;
         privacyActive = false;
+        initialThumbCaptured = false;
         updateViewerP6Buttons();
+        connected = true;
         applyConnectedInfo(info);
-        recordSavedDevice(connMode, targetStr, $('connToken').value, remoteOs);
+        activeSessionBookKey = recordSavedDevice(connMode, targetStr, $('connToken').value, remoteOs, info.route);
+        refreshTunnelList().catch(() => {});
         const ack = info.ack;
         log(`E2EE 连接成功 [${info.route} -> ${info.endpoint}]: 远端=${remoteOs || 'unknown'} ${ack.captureBackend} ${ack.width}x${ack.height} (${(ack.monitors || []).length}屏)`);
         toast(info.route === 'lan-p2p' ? `🔒 E2EE 局域网直连 (${info.endpoint})` : `🔒 E2EE 已连接 (${ack.inputBackend})`, 'ok');
       } else {
-        recordSavedDevice(connMode, targetStr, $('connToken').value, 'web');
+        activeSessionBookKey = recordSavedDevice(connMode, targetStr, $('connToken').value, 'web', 'relay');
         toast('已建立 Web 远程连接', 'ok');
       }
       connected = true;
       secFrames = 0;
+      secRenderedFrames = 0;
       secBytes = 0;
+      curFps = 0;
+      curRenderFps = 0;
+      curKbps = 0;
+      lastEncodeMs = 0;
       lastRttMs = 0;
       losslessState = false;
+      updateStatsHudPanel();
       $('hud').textContent = '等待首帧推流...';
       $('connNavDot').className = 'nav-dot on';
       $('emptyStage').style.display = 'none';
@@ -1513,6 +1820,11 @@ window.addEventListener('DOMContentLoaded', () => {
 
   $('btnDisconnect').addEventListener('click', async () => {
     const wasConnected = connected;
+    if (wasConnected) {
+      captureActiveSessionThumbnail();
+    }
+    activeSessionBookKey = '';
+    initialThumbCaptured = false;
     reconnecting = false;
     reconnToken++;
     lastConnectParams = null;
@@ -1528,12 +1840,17 @@ window.addEventListener('DOMContentLoaded', () => {
     }
     audioEnabled = false;
     privacyActive = false;
+    remoteTunnelSupported = false;
     updateViewerP6Buttons();
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => {});
     }
     webLoopToken++;
     connected = false;
+    currentRouteDesc = '未连接';
+    updateTunnelSupportUi();
+    updateStatsHudPanel();
+    renderTunnelItems([]);
     $('connNavDot').className = 'nav-dot';
     $('e2eeBadge').style.display = 'none';
     $('viewOnlyBadge').style.display = 'none';
@@ -2703,6 +3020,164 @@ window.addEventListener('DOMContentLoaded', () => {
     }
   });
 
+  // ---- E2EE Multiplexed TCP Port Tunneling ----
+  function renderTunnelItems(list) {
+    const box = $('tunnelList');
+    if (!box) return;
+    box.innerHTML = '';
+    if (!Array.isArray(list) || list.length === 0) {
+      const empty = document.createElement('div');
+      empty.style.color = 'var(--muted)';
+      empty.style.fontSize = '12.5px';
+      empty.style.padding = '8px 0';
+      empty.textContent = '当前暂无活动的本地端口转发隧道';
+      box.appendChild(empty);
+      return;
+    }
+    for (const t of list) {
+      const row = document.createElement('div');
+      row.className = 'file-row';
+
+      const left = document.createElement('div');
+      left.style.fontFamily = 'Consolas, "SF Mono", monospace';
+      left.style.fontSize = '12.5px';
+      left.style.fontWeight = '600';
+      left.textContent = `127.0.0.1:${t.localPort}  ──🔒 E2EE──▶  ${t.targetHost}:${t.targetPort}`;
+
+      const right = document.createElement('div');
+      right.style.display = 'flex';
+      right.style.gap = '6px';
+      right.style.alignItems = 'center';
+
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'btn xs ghost';
+      copyBtn.textContent = '📋 复制本地地址';
+      copyBtn.addEventListener('click', async () => {
+        const addr = `127.0.0.1:${t.localPort}`;
+        if (isTauri && invoke) await invoke('local_clipboard_set', { text: addr }).catch(() => {});
+        else if (navigator.clipboard) navigator.clipboard.writeText(addr).catch(() => {});
+        toast(`已复制本地隧道地址 ${addr}`, 'ok');
+      });
+
+      const stopBtn = document.createElement('button');
+      stopBtn.type = 'button';
+      stopBtn.className = 'btn xs danger';
+      stopBtn.textContent = '✕ 停止';
+      stopBtn.addEventListener('click', async () => {
+        if (!isTauri || !invoke) return;
+        await invoke('remote_stop_tunnel', { localPort: Number(t.localPort) }).catch(() => {});
+        toast(`已关闭本地端口转发 127.0.0.1:${t.localPort}`);
+        log(`已停止 TCP 端口隧道: 127.0.0.1:${t.localPort}`);
+        refreshTunnelList().catch(() => {});
+      });
+
+      right.appendChild(copyBtn);
+      right.appendChild(stopBtn);
+      row.appendChild(left);
+      row.appendChild(right);
+      box.appendChild(row);
+    }
+  }
+
+  async function refreshTunnelList() {
+    if (!isTauri || !invoke || !connected) {
+      renderTunnelItems([]);
+      return;
+    }
+    try {
+      const list = await invoke('remote_list_tunnels');
+      renderTunnelItems(list || []);
+    } catch {
+      renderTunnelItems([]);
+    }
+  }
+
+  document.querySelectorAll('.tun-preset-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const parts = String(btn.dataset.preset || '').split(':');
+      if (parts.length === 3) {
+        $('tunLocalPort').value = parts[0];
+        $('tunTargetHost').value = parts[1];
+        $('tunTargetPort').value = parts[2];
+      }
+    });
+  });
+
+  $('btnAddTunnel').addEventListener('click', async () => {
+    if (!isTauri || !invoke || !connected) {
+      toast('请先连接远程设备后再开启加密端口转发', 'err');
+      return;
+    }
+    if (!remoteTunnelSupported) {
+      toast('远端主机尚未开启端口转发权限（需被控端在高级设置勾选开启）', 'err');
+      return;
+    }
+    const localPort = Number($('tunLocalPort').value) || 0;
+    const targetHost = $('tunTargetHost').value.trim() || '127.0.0.1';
+    const targetPort = Number($('tunTargetPort').value) || 0;
+    if (localPort < 1024 || localPort > 65535 || targetPort < 1 || targetPort > 65535) {
+      toast('本地监听端口需在 1024~65535，远端目标端口需在 1~65535', 'err');
+      return;
+    }
+    $('btnAddTunnel').disabled = true;
+    try {
+      const info = await invoke('remote_start_tunnel', { localPort, targetHost, targetPort });
+      toast(`🔀 已建立 E2EE 端口映射 127.0.0.1:${info.localPort} → ${info.targetHost}:${info.targetPort}`, 'ok');
+      log(`E2EE TCP 端口隧道已就绪: 127.0.0.1:${info.localPort} -> ${info.targetHost}:${info.targetPort}`);
+      await refreshTunnelList();
+    } catch (e) {
+      toast('开启端口转发失败: ' + e, 'err');
+    } finally {
+      $('btnAddTunnel').disabled = false;
+    }
+  });
+
+  // ---- Host Interactive Connection Consent Modal ----
+  function presentNextConsentModal() {
+    if (activeConsentReq || consentQueue.length === 0) return;
+    activeConsentReq = consentQueue.shift();
+    let remain = Math.max(1, Number(activeConsentReq.timeoutSec) || 20);
+    const modeLabel = activeConsentReq.requestedViewOnly ? '请求只读观看画面' : '请求完整远程控制';
+    $('consentClientText').textContent = `请求方设备：${activeConsentReq.clientName || '远控端'}`;
+    $('consentSourceText').textContent = `来源地址：${activeConsentReq.source || '未知'} · ${modeLabel}`;
+    $('consentCountdown').textContent = `请在 ${remain} 秒内确认，超时将自动拒绝本次临时密码连入`;
+    $('consentModal').style.display = 'flex';
+
+    if (consentTimer) clearInterval(consentTimer);
+    consentTimer = setInterval(() => {
+      remain -= 1;
+      if (remain <= 0) {
+        resolveActiveConsent('reject', true);
+      } else {
+        $('consentCountdown').textContent = `请在 ${remain} 秒内确认，超时将自动拒绝本次临时密码连入`;
+      }
+    }, 1000);
+  }
+
+  async function resolveActiveConsent(decision, autoTimeout = false) {
+    if (consentTimer) {
+      clearInterval(consentTimer);
+      consentTimer = null;
+    }
+    const req = activeConsentReq;
+    activeConsentReq = null;
+    $('consentModal').style.display = 'none';
+    if (req && isTauri && invoke) {
+      await invoke('host_resolve_consent', { reqId: req.reqId, decision }).catch(() => {});
+      if (autoTimeout) {
+        log(`临时密码连入请求超时自动拒绝: ${req.clientName} (${req.source})`);
+      } else {
+        log(`已处理临时密码连入确认 [${decision}]: ${req.clientName} (${req.source})`);
+      }
+    }
+    presentNextConsentModal();
+  }
+
+  $('btnConsentFull').addEventListener('click', () => resolveActiveConsent('allow_full', false));
+  $('btnConsentViewOnly').addEventListener('click', () => resolveActiveConsent('allow_view_only', false));
+  $('btnConsentReject').addEventListener('click', () => resolveActiveConsent('reject', false));
+
   async function initMode() {
     loadSettings();
     applyConnMode(connMode);
@@ -2729,6 +3204,12 @@ window.addEventListener('DOMContentLoaded', () => {
         });
         listen('remote-disconnected', (event) => {
           handleUnexpectedDisconnect(event.payload);
+        });
+        listen('host-consent-request', (event) => {
+          const req = event.payload || {};
+          if (!req.reqId) return;
+          consentQueue.push(req);
+          presentNextConsentModal();
         });
         listen('remote-clipboard-push', async (event) => {
           if (!connected || !$('hostAutoClipSync').checked) return;
@@ -2779,6 +3260,9 @@ window.addEventListener('DOMContentLoaded', () => {
         $('engineDot').className = 'dot ok';
         $('engineText').textContent = `原生引擎就绪 v${info.version}`;
         log(`Tauri 2 引擎就绪 (${info.os}/${info.arch} v${info.version})`);
+        if (savedDevices.length > 0) {
+          probeSavedBook(true);
+        }
         const bootMinimized = Boolean(info.launchedMinimized);
         if ((bootMinimized || $('hostAutoStart').checked) && !hostRunning) {
           log(bootMinimized ? '开机静默自启：正在后台开启被控服务...' : '检测到已勾选「启动时自动开启被控服务」，正在自动启动...');

@@ -10,16 +10,18 @@ use ctd_protocol::{
     write_frame, write_frame_opt_cipher, ChannelId, ChatMessagePayload, CursorStatePacket,
     DownloadChunkReq, E2eeClientHandshake, FileActionPayload, HelloAckPayload, HelloPayload,
     KeyEventPacket, MonitorSelectAckPayload, MouseEventPacket, MsgType, PrivacyAckPayload,
-    RecvCipher, SendCipher, TileEncoding, UploadChunkMeta, VideoTileFramePacket, FILE_CHUNK_SIZE,
+    RecvCipher, SendCipher, TileEncoding, TunnelOpenAckPayload, TunnelOpenPayload, UploadChunkMeta,
+    VideoTileFramePacket, FILE_CHUNK_SIZE,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::Arc;
-use tokio::net::TcpStream;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 use tokio::time::{timeout, Duration};
 
@@ -34,7 +36,17 @@ pub struct ConnectParams {
     pub initial_max_width: Option<u16>,
     pub initial_quality: Option<u8>,
     #[serde(default)]
+    pub initial_fps: Option<u8>,
+    #[serde(default)]
     pub request_view_only: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortForwardInfo {
+    pub local_port: u16,
+    pub target_host: String,
+    pub target_port: u16,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,10 +114,16 @@ pub struct DownloadResult {
 }
 
 type RpcWaiters = Arc<Mutex<HashMap<u8, VecDeque<oneshot::Sender<Vec<u8>>>>>>;
+type TunnelOpenWaiters = Arc<Mutex<HashMap<u32, oneshot::Sender<TunnelOpenAckPayload>>>>;
+type TunnelStreamMap = Arc<Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>>;
 
 pub struct RemoteClient {
     tx: mpsc::UnboundedSender<(MsgType, ChannelId, Vec<u8>)>,
     waiters: RpcWaiters,
+    tunnel_open_waiters: TunnelOpenWaiters,
+    tunnel_streams: TunnelStreamMap,
+    next_tunnel_id: Arc<AtomicU32>,
+    port_forwards: Mutex<HashMap<u16, (PortForwardInfo, Arc<Notify>)>>,
     upload_states: Mutex<HashMap<String, (u64, Sha256)>>,
     upload_order_notify: Arc<Notify>,
     remote_w: AtomicU16,
@@ -173,12 +191,12 @@ async fn perform_e2ee_hello(
     .map_err(|e| e.to_string())?;
 
     let (hdr, payload) = timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(24),
         read_frame_opt_cipher(&mut stream, Some(&mut recv_c)),
     )
     .await
-    .map_err(|_| "认证握手超时".to_string())?
-    .map_err(|_| "握手认证失败（访问密码错误或连接被拒绝）".to_string())?;
+    .map_err(|_| "等待远端确认或认证握手超时".to_string())?
+    .map_err(|_| "握手认证失败（访问密码错误、对方拒绝连接或受限制）".to_string())?;
 
     if hdr.msg_type != MsgType::HelloAck {
         return Err("握手认证被拒绝（密码错误）".into());
@@ -320,6 +338,8 @@ impl RemoteClient {
         let (mut rd, mut wr) = stream.into_split();
         let (tx, mut rx) = mpsc::unbounded_channel::<(MsgType, ChannelId, Vec<u8>)>();
         let waiters: RpcWaiters = Arc::new(Mutex::new(HashMap::new()));
+        let tunnel_open_waiters: TunnelOpenWaiters = Arc::new(Mutex::new(HashMap::new()));
+        let tunnel_streams: TunnelStreamMap = Arc::new(Mutex::new(HashMap::new()));
         let manual_disconnect = Arc::new(AtomicBool::new(false));
         let download_cancel = Arc::new(AtomicBool::new(false));
         let upload_order_notify = Arc::new(Notify::new());
@@ -346,6 +366,8 @@ impl RemoteClient {
         // 3. Dedicated Continuous Encrypted Reader Task
         let cancel_rd = cancel.clone();
         let waiters_rd = waiters.clone();
+        let tun_open_rd = tunnel_open_waiters.clone();
+        let tun_streams_rd = tunnel_streams.clone();
         let manual_disc_rd = manual_disconnect.clone();
         let dl_cancel_rd = download_cancel.clone();
         let upload_order_rd = upload_order_notify.clone();
@@ -392,6 +414,34 @@ impl RemoteClient {
                             on_chat(chat);
                         }
                     }
+                    MsgType::TunnelOpenAck => {
+                        if let Ok(ack) = serde_json::from_slice::<TunnelOpenAckPayload>(&payload) {
+                            if let Some(otx) = tun_open_rd.lock().await.remove(&ack.tunnel_id) {
+                                let _ = otx.send(ack);
+                            }
+                        }
+                    }
+                    MsgType::TunnelData => {
+                        if payload.len() > 4 {
+                            let tid = u32::from_le_bytes([
+                                payload[0], payload[1], payload[2], payload[3],
+                            ]);
+                            let tx_opt = tun_streams_rd.lock().await.get(&tid).cloned();
+                            if let Some(stx) = tx_opt {
+                                if stx.send(payload[4..].to_vec()).await.is_err() {
+                                    tun_streams_rd.lock().await.remove(&tid);
+                                }
+                            }
+                        }
+                    }
+                    MsgType::TunnelClose => {
+                        if payload.len() >= 4 {
+                            let tid = u32::from_le_bytes([
+                                payload[0], payload[1], payload[2], payload[3],
+                            ]);
+                            tun_streams_rd.lock().await.remove(&tid);
+                        }
+                    }
                     MsgType::Pong if payload.len() >= 8 => {
                         let sent = u64::from_le_bytes(payload[0..8].try_into().unwrap());
                         let now = now_us();
@@ -411,6 +461,8 @@ impl RemoteClient {
             }
             dl_cancel_rd.store(true, Ordering::Release);
             waiters_rd.lock().await.clear();
+            tun_open_rd.lock().await.clear();
+            tun_streams_rd.lock().await.clear();
             upload_order_rd.notify_waiters();
             if !manual_disc_rd.load(Ordering::Acquire) {
                 on_disconnect("远端连接已中断".to_string());
@@ -439,6 +491,10 @@ impl RemoteClient {
         let client = Self {
             tx,
             waiters,
+            tunnel_open_waiters,
+            tunnel_streams,
+            next_tunnel_id: Arc::new(AtomicU32::new(1)),
+            port_forwards: Mutex::new(HashMap::new()),
             upload_states: Mutex::new(HashMap::new()),
             upload_order_notify,
             remote_w: AtomicU16::new(init_w),
@@ -450,7 +506,8 @@ impl RemoteClient {
         };
         let mw = params.initial_max_width.unwrap_or(1280);
         let q = params.initial_quality.unwrap_or(68);
-        let _ = client.set_stream_quality(mw, q);
+        let fps = params.initial_fps.unwrap_or(30);
+        let _ = client.set_stream_params(mw, q, fps);
         Ok(client)
     }
 
@@ -490,10 +547,182 @@ impl RemoteClient {
     }
 
     pub fn set_stream_quality(&self, max_w: u16, quality: u8) -> Result<(), String> {
-        let mut p = vec![0u8; 3];
-        p[0..2].copy_from_slice(&max_w.to_le_bytes());
-        p[2] = quality;
+        self.set_stream_params(max_w, quality, 0)
+    }
+
+    pub fn set_stream_params(
+        &self,
+        max_w: u16,
+        quality: u8,
+        target_fps: u8,
+    ) -> Result<(), String> {
+        let mut p = Vec::with_capacity(4);
+        p.extend_from_slice(&max_w.to_le_bytes());
+        p.push(quality);
+        if target_fps > 0 {
+            p.push(target_fps.clamp(5, 60));
+        }
         self.send_fast(MsgType::RequestKeyFrame, ChannelId::Control, p)
+    }
+
+    /// Starts a local `127.0.0.1:<local_port>` TCP listener whose accepted streams are
+    /// multiplexed over the encrypted E2EE session to `target_host:target_port` on the Host.
+    pub async fn start_port_forward(
+        &self,
+        local_port: u16,
+        target_host: &str,
+        target_port: u16,
+    ) -> Result<PortForwardInfo, String> {
+        let clean_host = target_host.trim().to_string();
+        if clean_host.is_empty() || target_port == 0 {
+            return Err("请输入有效的远端目标主机与端口".into());
+        }
+        if local_port > 0 && self.port_forwards.lock().await.contains_key(&local_port) {
+            return Err(format!("本机端口 127.0.0.1:{local_port} 已在转发列表中"));
+        }
+
+        let listener = TcpListener::bind(("127.0.0.1", local_port))
+            .await
+            .map_err(|e| format!("无法绑定本机端口 127.0.0.1:{local_port}: {e}"))?;
+        let bound_port = listener.local_addr().map_err(|e| e.to_string())?.port();
+
+        let info = PortForwardInfo {
+            local_port: bound_port,
+            target_host: clean_host.clone(),
+            target_port,
+        };
+        let stop_fwd = Arc::new(Notify::new());
+        self.port_forwards
+            .lock()
+            .await
+            .insert(bound_port, (info.clone(), stop_fwd.clone()));
+
+        let stop_accept = stop_fwd;
+        let session_cancel = self.cancel.clone();
+        let tx_main = self.tx.clone();
+        let open_waiters = self.tunnel_open_waiters.clone();
+        let stream_map = self.tunnel_streams.clone();
+        let id_gen = self.next_tunnel_id.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let acc_res = tokio::select! {
+                    _ = session_cancel.notified() => break,
+                    _ = stop_accept.notified() => break,
+                    r = listener.accept() => r,
+                };
+                let Ok((local_stream, _)) = acc_res else { break };
+                let _ = local_stream.set_nodelay(true);
+
+                let tid = id_gen.fetch_add(1, Ordering::Relaxed);
+                let tx_conn = tx_main.clone();
+                let open_w = open_waiters.clone();
+                let streams = stream_map.clone();
+                let thost = clean_host.clone();
+                let cancel_conn = session_cancel.clone();
+
+                tokio::spawn(async move {
+                    let (otx, orx) = oneshot::channel();
+                    let (dtx, mut drx) = mpsc::channel::<Vec<u8>>(64);
+                    open_w.lock().await.insert(tid, otx);
+                    streams.lock().await.insert(tid, dtx);
+
+                    let req = TunnelOpenPayload {
+                        tunnel_id: tid,
+                        target_host: thost,
+                        target_port,
+                    };
+                    let Ok(req_bytes) = serde_json::to_vec(&req) else {
+                        open_w.lock().await.remove(&tid);
+                        streams.lock().await.remove(&tid);
+                        return;
+                    };
+                    if tx_conn
+                        .send((MsgType::TunnelOpen, ChannelId::Tunnel, req_bytes))
+                        .is_err()
+                    {
+                        open_w.lock().await.remove(&tid);
+                        streams.lock().await.remove(&tid);
+                        return;
+                    }
+
+                    let ack = match timeout(Duration::from_secs(6), orx).await {
+                        Ok(Ok(a)) => a,
+                        _ => {
+                            open_w.lock().await.remove(&tid);
+                            streams.lock().await.remove(&tid);
+                            return;
+                        }
+                    };
+                    if !ack.ok {
+                        streams.lock().await.remove(&tid);
+                        return;
+                    }
+
+                    let (mut lrd, mut lwr) = local_stream.into_split();
+                    let streams_wr = streams.clone();
+                    tokio::spawn(async move {
+                        while let Some(chunk) = drx.recv().await {
+                            if lwr.write_all(&chunk).await.is_err() {
+                                break;
+                            }
+                        }
+                        let _ = lwr.shutdown().await;
+                        streams_wr.lock().await.remove(&tid);
+                    });
+
+                    let mut buf = vec![0u8; 32 * 1024];
+                    loop {
+                        let r = tokio::select! {
+                            _ = cancel_conn.notified() => break,
+                            r = lrd.read(&mut buf) => r,
+                        };
+                        match r {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let mut pkt = Vec::with_capacity(4 + n);
+                                pkt.extend_from_slice(&tid.to_le_bytes());
+                                pkt.extend_from_slice(&buf[..n]);
+                                if tx_conn
+                                    .send((MsgType::TunnelData, ChannelId::Tunnel, pkt))
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    streams.lock().await.remove(&tid);
+                    let _ = tx_conn.send((
+                        MsgType::TunnelClose,
+                        ChannelId::Tunnel,
+                        tid.to_le_bytes().to_vec(),
+                    ));
+                });
+            }
+        });
+
+        Ok(info)
+    }
+
+    pub async fn stop_port_forward(&self, local_port: u16) -> bool {
+        if let Some((_, stop_n)) = self.port_forwards.lock().await.remove(&local_port) {
+            stop_n.notify_waiters();
+            return true;
+        }
+        false
+    }
+
+    pub async fn list_port_forwards(&self) -> Vec<PortForwardInfo> {
+        let mut list: Vec<PortForwardInfo> = self
+            .port_forwards
+            .lock()
+            .await
+            .values()
+            .map(|(info, _)| info.clone())
+            .collect();
+        list.sort_by_key(|x| x.local_port);
+        list
     }
 
     pub fn set_audio_enabled(&self, enabled: bool) -> Result<(), String> {
@@ -1168,6 +1397,8 @@ mod tests {
             allow_privacy_mode: true,
             lan_discovery: false,
             require_e2ee: true,
+            require_consent_for_temp: false,
+            allow_tcp_tunnel: true,
         };
         let host = HostHandle::start(cfg).await.unwrap();
         let privacy_flag = Arc::new(AtomicBool::new(false));
@@ -1194,6 +1425,7 @@ mod tests {
             client_name: Some("BadClient".into()),
             initial_max_width: Some(640),
             initial_quality: Some(60),
+            initial_fps: Some(60),
             request_view_only: None,
         };
         assert!(
@@ -1409,6 +1641,150 @@ mod tests {
 
         client.disconnect();
         host.stop();
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn e2ee_consent_mode_and_tcp_port_tunnel_roundtrip() {
+        use crate::host::ConsentDecision;
+
+        // Spin up a dummy local TCP echo server on the Host side
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = echo_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    if let Ok(n) = s.read(&mut buf).await {
+                        let _ = s.write_all(&buf[..n]).await;
+                    }
+                });
+            }
+        });
+
+        let tmp_root = std::env::temp_dir().join(format!("ctd-tun-{}", rand::random::<u32>()));
+        std::fs::create_dir_all(&tmp_root).unwrap();
+        let cfg = HostConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            token: "temp-consent-pass".into(),
+            unattended_token: "perm-bypass-pass".into(),
+            view_only_token: String::new(),
+            device_id: "777666555".into(),
+            device_secret: "sec-123".into(),
+            device_name: "ConsentHost".into(),
+            relay_addr: None,
+            fps: 30,
+            jpeg_quality: 70,
+            force_synthetic: true,
+            file_root: tmp_root.clone(),
+            allow_input: true,
+            allow_exec: false,
+            exec_allowlist: vec![],
+            prevent_sleep: false,
+            auto_clipboard_sync: false,
+            allow_audio: false,
+            allow_privacy_mode: false,
+            lan_discovery: false,
+            require_e2ee: true,
+            require_consent_for_temp: true,
+            allow_tcp_tunnel: true,
+        };
+        let host = HostHandle::start(cfg).await.unwrap();
+        let addr = host.status().bind_addr;
+
+        // 1. Temporary password triggers consent callback -> Reject denies session
+        let next_decision = Arc::new(std::sync::Mutex::new(ConsentDecision::Reject));
+        let nd_cb = next_decision.clone();
+        let host_for_cb = Arc::new(tokio::sync::Mutex::new(Some(host)));
+        let hf_clone = host_for_cb.clone();
+        {
+            let guard = host_for_cb.lock().await;
+            let h = guard.as_ref().unwrap();
+            h.set_consent_handler(Arc::new(move |req| {
+                let dec = *nd_cb.lock().unwrap();
+                let hf = hf_clone.clone();
+                tokio::spawn(async move {
+                    if let Some(ref hh) = *hf.lock().await {
+                        hh.resolve_consent(&req.req_id, dec);
+                    }
+                });
+            }));
+        }
+
+        let temp_params = ConnectParams {
+            direct_addr: Some(addr.clone()),
+            relay_addr: None,
+            device_id: None,
+            token: "temp-consent-pass".into(),
+            client_name: Some("HelperPeer".into()),
+            initial_max_width: Some(640),
+            initial_quality: Some(60),
+            initial_fps: Some(30),
+            request_view_only: None,
+        };
+        assert!(
+            RemoteClient::connect_streaming(&temp_params, |_| {}, |_| {}, |_| {}, |_| {}, |_| {}, |_| {}, |_| {})
+                .await
+                .is_err()
+        );
+
+        // 2. Consent AllowViewOnly downgrades temporary-password session to view_only=true
+        *next_decision.lock().unwrap() = ConsentDecision::AllowViewOnly;
+        let vo_session = RemoteClient::connect_streaming(
+            &temp_params,
+            |_| {},
+            |_| {},
+            |_| {},
+            |_| {},
+            |_| {},
+            |_| {},
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(vo_session.info.ack.view_only);
+        vo_session.disconnect();
+
+        // 3. Unattended permanent password bypasses consent popup AND exercises E2EE TCP port tunnel!
+        let perm_params = ConnectParams {
+            token: "perm-bypass-pass".into(),
+            ..temp_params
+        };
+        let full_client = RemoteClient::connect_streaming(
+            &perm_params,
+            |_| {},
+            |_| {},
+            |_| {},
+            |_| {},
+            |_| {},
+            |_| {},
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(!full_client.info.ack.view_only);
+
+        let fwd = full_client
+            .start_port_forward(0, "127.0.0.1", echo_port)
+            .await
+            .unwrap();
+        assert!(fwd.local_port > 0);
+        assert_eq!(full_client.list_port_forwards().await.len(), 1);
+
+        let mut local_sock = TcpStream::connect(("127.0.0.1", fwd.local_port))
+            .await
+            .unwrap();
+        let msg = b"HELLO_RUSTDESK_STYLE_E2EE_TUNNEL_v130";
+        local_sock.write_all(msg).await.unwrap();
+        let mut echoed = vec![0u8; msg.len()];
+        local_sock.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(echoed.as_slice(), msg);
+
+        assert!(full_client.stop_port_forward(fwd.local_port).await);
+        full_client.disconnect();
+        if let Some(h) = host_for_cb.lock().await.take() {
+            h.stop();
+        }
         let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }

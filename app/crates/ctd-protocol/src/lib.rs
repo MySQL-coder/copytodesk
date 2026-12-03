@@ -86,6 +86,10 @@ pub enum MsgType {
     AudioFrame = 0x80,
     AudioControl = 0x81,
     ChatMsg = 0x90,
+    TunnelOpen = 0xA0,
+    TunnelOpenAck = 0xA1,
+    TunnelData = 0xA2,
+    TunnelClose = 0xA3,
 }
 
 impl TryFrom<u8> for MsgType {
@@ -131,6 +135,10 @@ impl TryFrom<u8> for MsgType {
             0x80 => Ok(Self::AudioFrame),
             0x81 => Ok(Self::AudioControl),
             0x90 => Ok(Self::ChatMsg),
+            0xA0 => Ok(Self::TunnelOpen),
+            0xA1 => Ok(Self::TunnelOpenAck),
+            0xA2 => Ok(Self::TunnelData),
+            0xA3 => Ok(Self::TunnelClose),
             other => Err(ProtocolError::UnknownMsgType(other)),
         }
     }
@@ -145,6 +153,7 @@ pub enum ChannelId {
     Input = 3,
     Audio = 4,
     File = 5,
+    Tunnel = 6,
 }
 
 pub mod frame_flags {
@@ -962,6 +971,23 @@ pub struct FileActionPayload {
     pub path: String,
     #[serde(default)]
     pub new_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TunnelOpenPayload {
+    pub tunnel_id: u32,
+    pub target_host: String,
+    pub target_port: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TunnelOpenAckPayload {
+    pub tunnel_id: u32,
+    pub ok: bool,
+    #[serde(default)]
+    pub error: String,
 }
 
 pub async fn write_frame<W: AsyncWrite + Unpin>(
