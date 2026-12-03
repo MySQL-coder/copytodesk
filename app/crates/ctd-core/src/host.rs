@@ -9,9 +9,9 @@ use crate::audio::{is_audio_loopback_supported, spawn_audio_loopback};
 use crate::capture::{create_capturer, now_us};
 use crate::host_auth::{compute_ownership_proof, validate_token, verify_host_token_role};
 use crate::host_files::{
-    cleanup_active_uploads, encode_download_chunk_err, handle_file_action, handle_file_download,
-    handle_file_download_chunk, handle_file_list, handle_file_upload, handle_file_upload_chunk,
-    ActiveDownload, ActiveUploads,
+    cleanup_active_uploads, cleanup_temp_zips, encode_download_chunk_err, handle_file_action,
+    handle_file_download, handle_file_download_chunk, handle_file_list, handle_file_upload,
+    handle_file_upload_chunk, ActiveDownload, ActiveUploads, TempZips,
 };
 pub use crate::host_auth::{AuthRateLimiter, MIN_TOKEN_LEN};
 use crate::clipboard;
@@ -21,7 +21,7 @@ use crate::discovery::{spawn_lan_responder, DISCOVERY_UDP_PORT};
 use crate::input::{create_injector, InputInjector};
 use crate::power::{set_thread_prevent_sleep, SleepInhibitor};
 use ctd_protocol::{
-    frame_flags, hmac_sha256, read_frame, read_frame_opt_cipher, write_frame,
+    frame_flags, hmac_sha256, read_frame, read_frame_opt_cipher, read_line_unbuffered, write_frame,
     write_frame_opt_cipher, ChannelId, ChatMessagePayload, CursorStatePacket, HelloAckPayload,
     HelloPayload, KeyEventPacket, MonitorInfo, MonitorSelectAckPayload, MouseEventPacket, MsgType,
     PrivacyAckPayload, SendCipher, ServerE2eeHandshake,
@@ -38,7 +38,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
-use tokio::sync::{broadcast, Mutex, Notify, RwLock};
+use tokio::sync::{broadcast, Mutex, Notify, RwLock, Semaphore};
 use tokio::time::{sleep, Duration, Instant};
 
 fn default_true() -> bool {
@@ -176,6 +176,7 @@ struct SharedState {
     lan_addrs: Vec<String>,
     relay_status: std::sync::RwLock<String>,
     auth_limiter: AuthRateLimiter,
+    auth_kdf_sem: Arc<Semaphore>,
     width: AtomicU32,
     height: AtomicU32,
     monitors: std::sync::RwLock<Vec<MonitorInfo>>,
@@ -286,7 +287,9 @@ impl HostHandle {
             .map_err(|e| format!("create file_root {:?}: {}", cfg.file_root, e))?;
         if let Ok(rd) = std::fs::read_dir(&cfg.file_root) {
             for item in rd.flatten() {
-                if item.file_name().to_string_lossy().starts_with(".ctdtemp_") {
+                let fname = item.file_name();
+                let name_str = fname.to_string_lossy();
+                if name_str.starts_with(".ctdtemp_") || name_str.ends_with(".ctdpart") {
                     let _ = std::fs::remove_file(item.path());
                 }
             }
@@ -336,6 +339,7 @@ impl HostHandle {
             lan_addrs,
             relay_status: std::sync::RwLock::new(initial_relay_status),
             auth_limiter: AuthRateLimiter::new(),
+            auth_kdf_sem: Arc::new(Semaphore::new(4)),
             width: AtomicU32::new(init_w),
             height: AtomicU32::new(init_h),
             monitors: std::sync::RwLock::new(init_monitors),
@@ -834,25 +838,28 @@ async fn relay_loop(state: Arc<SharedState>, relay_addr: String) {
                                             let st = state.clone();
                                             let addr = relay_addr.clone();
                                             tokio::spawn(async move {
-                                                if let Ok(Ok(ds)) = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(&addr)).await {
+                                                if let Ok(Ok(mut ds)) = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(&addr)).await {
                                                     let _ = ds.set_nodelay(true);
-                                                    let mut r = BufReader::new(ds);
                                                     let acc = format!("ACCEPT {session_id}\n");
-                                                    if r.get_mut().write_all(acc.as_bytes()).await.is_ok() {
-                                                        let mut ok = String::new();
-                                                        if tokio::time::timeout(Duration::from_secs(5), r.read_line(&mut ok)).await.is_ok()
-                                                            && ok.starts_with("OK TUNNEL")
+                                                    if ds.write_all(acc.as_bytes()).await.is_ok() {
+                                                        if let Ok(Ok(ok)) = tokio::time::timeout(
+                                                            Duration::from_secs(5),
+                                                            read_line_unbuffered(&mut ds, 256),
+                                                        )
+                                                        .await
                                                         {
-                                                            // v1.0.1+ relays append the viewer's public IP so brute-force
-                                                            // limiting stays per-attacker even through the relay.
-                                                            let peer_ip = ok
-                                                                .trim()
-                                                                .strip_prefix("OK TUNNEL")
-                                                                .map(str::trim)
-                                                                .filter(|s| !s.is_empty() && s.len() <= 64)
-                                                                .unwrap_or("unknown");
-                                                            let source = format!("relay:{peer_ip}");
-                                                            handle_client(st, r.into_inner(), source).await;
+                                                            if ok.starts_with("OK TUNNEL") {
+                                                                // v1.0.1+ relays append the viewer's public IP so brute-force
+                                                                // limiting stays per-attacker even through the relay.
+                                                                let peer_ip = ok
+                                                                    .trim()
+                                                                    .strip_prefix("OK TUNNEL")
+                                                                    .map(str::trim)
+                                                                    .filter(|s| !s.is_empty() && s.len() <= 64)
+                                                                    .unwrap_or("unknown");
+                                                                let source = format!("relay:{peer_ip}");
+                                                                handle_client(st, ds, source).await;
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -896,9 +903,13 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream, source: Strin
         return;
     };
 
-    let (mut rx_cipher, tx_cipher, hello) = match first_hdr.msg_type {
+    let (mut rx_cipher, tx_cipher, hello, token_view_only) = match first_hdr.msg_type {
         MsgType::E2eeInit => {
             let use_v2_kdf = (first_hdr.flags & frame_flags::E2EE_V2_KDF) != 0;
+            if state.cfg.require_e2ee && !use_v2_kdf {
+                state.auth_limiter.record_failure(&source);
+                return;
+            }
             let Ok((pending_hs, ack_payload)) =
                 ServerE2eeHandshake::begin_with_kdf(&first_payload, use_v2_kdf)
             else {
@@ -933,23 +944,41 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream, source: Strin
                 state.auth_limiter.record_failure(&source);
                 return;
             }
-            // Try temporary token, unattended permanent token, then optional view-only token
-            let mut opened_opt = pending_hs
-                .try_open_first_frame(&state.cfg.token, &h_hdr, &h_ct)
-                .ok();
-            if opened_opt.is_none() {
-                let perm = state.cfg.unattended_token.trim();
-                if !perm.is_empty() {
-                    opened_opt = pending_hs.try_open_first_frame(perm, &h_hdr, &h_ct).ok();
+            // Offload 100k-round PBKDF2 candidate checks to blocking pool under a bounded semaphore
+            let Ok(Ok(_kdf_permit)) = tokio::time::timeout(
+                Duration::from_secs(5),
+                state.auth_kdf_sem.clone().acquire_owned(),
+            )
+            .await
+            else {
+                return;
+            };
+            let tok_temp = state.cfg.token.trim().to_string();
+            let tok_perm = state.cfg.unattended_token.trim().to_string();
+            let tok_vo = state.cfg.view_only_token.trim().to_string();
+            let opened_opt = tokio::task::spawn_blocking(move || {
+                if !tok_temp.is_empty() {
+                    if let Ok((s, r, pt)) = pending_hs.try_open_first_frame(&tok_temp, &h_hdr, &h_ct) {
+                        return Some((s, r, pt, false));
+                    }
                 }
-            }
-            if opened_opt.is_none() {
-                let vo = state.cfg.view_only_token.trim();
-                if !vo.is_empty() {
-                    opened_opt = pending_hs.try_open_first_frame(vo, &h_hdr, &h_ct).ok();
+                if !tok_perm.is_empty() {
+                    if let Ok((s, r, pt)) = pending_hs.try_open_first_frame(&tok_perm, &h_hdr, &h_ct) {
+                        return Some((s, r, pt, false));
+                    }
                 }
-            }
-            let Some((send_c, recv_c, h_pt)) = opened_opt else {
+                if !tok_vo.is_empty() {
+                    if let Ok((s, r, pt)) = pending_hs.try_open_first_frame(&tok_vo, &h_hdr, &h_ct) {
+                        return Some((s, r, pt, true));
+                    }
+                }
+                None
+            })
+            .await
+            .ok()
+            .flatten();
+
+            let Some((send_c, recv_c, h_pt, e2ee_vo)) = opened_opt else {
                 state.auth_limiter.record_failure(&source);
                 return;
             };
@@ -957,7 +986,18 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream, source: Strin
                 state.auth_limiter.record_failure(&source);
                 return;
             };
-            (Some(recv_c), Some(send_c), hello)
+            // v1.2.1+ clients omit redundant plaintext `hello.token` inside E2EE; older v1.1/v1.2.0
+            // clients still send it, so verify if non-empty.
+            let final_vo = if hello.token.trim().is_empty() {
+                e2ee_vo
+            } else {
+                let Some(legacy_vo) = verify_host_token_role(&hello.token, &state.cfg) else {
+                    state.auth_limiter.record_failure(&source);
+                    return;
+                };
+                e2ee_vo || legacy_vo
+            };
+            (Some(recv_c), Some(send_c), hello, final_vo)
         }
         MsgType::Hello => {
             if state.cfg.require_e2ee {
@@ -967,18 +1007,19 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream, source: Strin
             let Ok(hello) = serde_json::from_slice::<HelloPayload>(&first_payload) else {
                 return;
             };
-            (None, None, hello)
+            let Some(vo) = verify_host_token_role(&hello.token, &state.cfg) else {
+                state.auth_limiter.record_failure(&source);
+                return;
+            };
+            (None, None, hello, vo)
         }
         _ => return,
     };
 
-    let Some(token_view_only) = verify_host_token_role(&hello.token, &state.cfg) else {
-        state.auth_limiter.record_failure(&source);
-        return;
-    };
     state.auth_limiter.record_success(&source);
 
     let is_view_only = token_view_only || hello.request_view_only;
+    let can_inject_input = state.cfg.allow_input && !is_view_only;
     let session_id = format!("{:08x}", rand::random::<u32>());
     let is_e2ee = tx_cipher.is_some();
     let wr: WriterGuard = Arc::new(Mutex::new((wr_raw, 1u32, tx_cipher)));
@@ -1145,6 +1186,7 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream, source: Strin
 
     let active_uploads: ActiveUploads = Arc::new(std::sync::Mutex::new(HashMap::new()));
     let active_download: ActiveDownload = Arc::new(std::sync::Mutex::new(None));
+    let temp_zips: TempZips = Arc::new(std::sync::Mutex::new(Vec::new()));
 
     loop {
         let frame_res = tokio::select! {
@@ -1225,14 +1267,14 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream, source: Strin
                 }
             }
             MsgType::MouseEvent => {
-                if !is_view_only {
+                if can_inject_input {
                     if let Ok(ev) = MouseEventPacket::deserialize(&payload) {
                         state.injector.inject_mouse(ev);
                     }
                 }
             }
             MsgType::KeyEvent => {
-                if !is_view_only {
+                if can_inject_input {
                     if let Ok(ev) = KeyEventPacket::deserialize(&payload) {
                         state.injector.inject_key(ev);
                     }
@@ -1415,8 +1457,9 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream, source: Strin
             MsgType::FileActionReq => {
                 let root = state.cfg.file_root.clone();
                 let uploads = active_uploads.clone();
+                let tz = temp_zips.clone();
                 let resp = tokio::task::spawn_blocking(move || {
-                    handle_file_action(&root, &payload, is_view_only, &uploads)
+                    handle_file_action(&root, &payload, is_view_only, &uploads, &tz)
                 })
                 .await
                 .unwrap_or_else(|e| {
@@ -1520,6 +1563,7 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream, source: Strin
 
     push_task.abort();
     cleanup_active_uploads(&active_uploads);
+    cleanup_temp_zips(&temp_zips);
     if session_audio.swap(false, Ordering::AcqRel) {
         let _ = state
             .audio_listeners
@@ -1562,31 +1606,52 @@ async fn handle_guarded_exec(cfg: &HostConfig, json_str: &str) -> String {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim();
-    if cmd.is_empty() || cmd.contains(['&', '|', ';', '>', '<', '`', '$', '\r', '\n']) {
+    let timeout_ms = val
+        .get("timeoutMs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(5000)
+        .clamp(500, 10_000);
+    if cmd.is_empty()
+        || cmd.len() > 256
+        || cmd.contains(['&', '|', ';', '>', '<', '`', '$', '%', '^', '"', '\'', '\r', '\n'])
+    {
         return serde_json::json!({ "ok": false, "allowed": false, "error": "Command blocked by guardrail" }).to_string();
     }
     let parts: Vec<&str> = cmd.split_whitespace().collect();
     let prog = parts[0].to_lowercase();
-    if !cfg
-        .exec_allowlist
-        .iter()
-        .any(|a| a.eq_ignore_ascii_case(&prog))
+    if prog.contains(['/', '\\'])
+        || !cfg
+            .exec_allowlist
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(&prog))
     {
         return serde_json::json!({ "ok": false, "allowed": false, "error": format!("Command '{prog}' not in allowlist") }).to_string();
     }
-    let mut c = if cfg!(target_os = "windows") {
-        let mut c = Command::new("cmd");
-        c.args(["/C", cmd]);
-        c
-    } else {
-        let mut c = Command::new(parts[0]);
-        if parts.len() > 1 {
-            c.args(&parts[1..]);
-        }
-        c
-    };
-    match c.output().await {
-        Ok(out) => serde_json::json!({
+    // Built-in shell-free `echo` so Windows never needs `cmd.exe /C`!
+    if prog == "echo" {
+        let mut out = parts[1..].join(" ");
+        out.push('\n');
+        return serde_json::json!({
+            "ok": true,
+            "allowed": true,
+            "exitCode": 0,
+            "stdout": out,
+            "stderr": "",
+        })
+        .to_string();
+    }
+    let mut c = Command::new(parts[0]);
+    if parts.len() > 1 {
+        c.args(&parts[1..]);
+    }
+    c.kill_on_drop(true);
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
+    match tokio::time::timeout(Duration::from_millis(timeout_ms), c.output()).await {
+        Ok(Ok(out)) => serde_json::json!({
             "ok": true,
             "allowed": true,
             "exitCode": out.status.code().unwrap_or(-1),
@@ -1594,6 +1659,14 @@ async fn handle_guarded_exec(cfg: &HostConfig, json_str: &str) -> String {
             "stderr": String::from_utf8_lossy(&out.stderr),
         })
         .to_string(),
-        Err(e) => serde_json::json!({ "ok": false, "allowed": true, "error": e.to_string() }).to_string(),
+        Ok(Err(e)) => {
+            serde_json::json!({ "ok": false, "allowed": true, "error": e.to_string() }).to_string()
+        }
+        Err(_) => serde_json::json!({
+            "ok": false,
+            "allowed": true,
+            "error": format!("Command timed out after {timeout_ms}ms")
+        })
+        .to_string(),
     }
 }

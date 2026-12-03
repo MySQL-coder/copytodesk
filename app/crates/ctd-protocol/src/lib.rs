@@ -1030,24 +1030,54 @@ pub async fn read_frame_opt_cipher<R: AsyncRead + Unpin>(
     }
 }
 
+/// Reads a single `\n`-terminated ASCII/UTF-8 control line directly from `reader`
+/// one byte at a time without `BufReader` lookahead, ensuring zero bytes of any
+/// immediately-coalesced binary `CTD1` frame are ever consumed or lost.
+pub async fn read_line_unbuffered<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_len: usize,
+) -> Result<String, ProtocolError> {
+    let mut buf = Vec::with_capacity(64.min(max_len));
+    let mut byte = [0u8; 1];
+    loop {
+        let n = reader.read(&mut byte).await?;
+        if n == 0 {
+            if buf.is_empty() {
+                return Err(ProtocolError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "EOF reading relay handshake line",
+                )));
+            }
+            break;
+        }
+        buf.push(byte[0]);
+        if byte[0] == b'\n' {
+            break;
+        }
+        if buf.len() >= max_len {
+            return Err(ProtocolError::RelayHandshake(
+                "Relay handshake line exceeded max length".into(),
+            ));
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 /// Performs the line-based `CONNECT <deviceId>\n` -> `OK TUNNEL\n` handshake against `signaling-relay`.
 pub async fn connect_via_relay(
     relay_addr: &str,
     device_id: &str,
 ) -> Result<tokio::net::TcpStream, ProtocolError> {
-    let stream = tokio::net::TcpStream::connect(relay_addr).await?;
+    let mut stream = tokio::net::TcpStream::connect(relay_addr).await?;
     stream.set_nodelay(true)?;
-    let mut reader = BufReader::new(stream);
-    reader
-        .get_mut()
+    stream
         .write_all(format!("CONNECT {device_id}\n").as_bytes())
         .await?;
-    let mut line = String::new();
-    reader.read_line(&mut line).await?;
+    let line = read_line_unbuffered(&mut stream, 256).await?;
     if !line.starts_with("OK TUNNEL") {
         return Err(ProtocolError::RelayHandshake(line.trim().to_string()));
     }
-    Ok(reader.into_inner())
+    Ok(stream)
 }
 
 /// Queries `LOOKUP <deviceId>\n` -> `OK LAN <ip1:port,ip2:port>\n` for fast LAN-first P2P direct race.
@@ -1266,5 +1296,30 @@ mod tests {
             seq_id: 2,
         };
         assert_eq!(c_rx.open(&shdr, &sct).unwrap(), b"v2-ack");
+    }
+
+    #[tokio::test]
+    async fn unbuffered_relay_line_preserves_coalesced_binary_frame() {
+        let (mut a, mut b) = tokio::io::duplex(512);
+        let (_, init_bytes) = E2eeClientHandshake::new();
+        // Coalesce the text tunnel ack and the first binary CTD1 frame into one single write
+        let mut combined = b"OK TUNNEL 203.0.113.42\n".to_vec();
+        let hdr = FrameHeader {
+            version: PROTOCOL_VERSION,
+            msg_type: MsgType::E2eeInit,
+            flags: frame_flags::E2EE_V2_KDF,
+            channel: ChannelId::Control as u8,
+            payload_len: init_bytes.len() as u32,
+            seq_id: 1,
+        };
+        combined.extend_from_slice(&hdr.to_bytes());
+        combined.extend_from_slice(&init_bytes);
+        a.write_all(&combined).await.unwrap();
+
+        let line = read_line_unbuffered(&mut b, 256).await.unwrap();
+        assert_eq!(line, "OK TUNNEL 203.0.113.42\n");
+        let (got_hdr, got_payload) = read_frame(&mut b).await.unwrap();
+        assert_eq!(got_hdr, hdr);
+        assert_eq!(got_payload.as_slice(), &init_bytes);
     }
 }

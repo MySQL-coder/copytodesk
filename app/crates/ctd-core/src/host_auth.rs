@@ -115,15 +115,20 @@ pub(crate) fn constant_time_token_eq(a: &str, b: &str) -> bool {
 
 /// Returns `Some(false)` for full-access passwords, `Some(true)` for view-only password, or `None` if invalid.
 pub(crate) fn verify_host_token_role(provided: &str, cfg: &HostConfig) -> Option<bool> {
-    if !cfg.token.is_empty() && constant_time_token_eq(provided, &cfg.token) {
+    let prov = provided.trim();
+    if prov.is_empty() {
+        return None;
+    }
+    let temp = cfg.token.trim();
+    if !temp.is_empty() && constant_time_token_eq(prov, temp) {
         return Some(false);
     }
     let perm = cfg.unattended_token.trim();
-    if !perm.is_empty() && constant_time_token_eq(provided, perm) {
+    if !perm.is_empty() && constant_time_token_eq(prov, perm) {
         return Some(false);
     }
     let vo = cfg.view_only_token.trim();
-    if !vo.is_empty() && constant_time_token_eq(provided, vo) {
+    if !vo.is_empty() && constant_time_token_eq(prov, vo) {
         return Some(true);
     }
     None

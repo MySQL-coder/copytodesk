@@ -97,10 +97,16 @@ def main() -> None:
     assert not missing_cmds, f"JS invokes unregistered Tauri commands: {missing_cmds}"
     print(f"[OK] All {len(invoked_cmds)} Tauri IPC commands verified")
 
-    # 5. Relay Python syntax + v2 device_owners.json persistence regression check
+    # 5. Relay Python syntax + version sync + v2 device_owners.json persistence + no retired /api/* POSTs
+    retired_fetches = re.findall(r"fetch\(\s*'/api/(?!devices)[^']*'", js)
+    assert not retired_fetches, f"Found retired plaintext /api/* fetch calls in app.js: {retired_fetches}"
     relay_path = ROOT / "mvp/server/signaling-relay.py"
     py_compile.compile(str(relay_path), doraise=True)
     relay_src = relay_path.read_text("utf-8")
+    m_relay_ver = re.search(r'"version":\s*"([^"]+)"', relay_src)
+    assert m_relay_ver and m_relay_ver.group(1) == cargo_ver, (
+        f"Relay version mismatch: relay={m_relay_ver.group(1) if m_relay_ver else None} vs Cargo={cargo_ver}"
+    )
     assert '"v": 2' in relay_src and "hmacKey" in relay_src, "Missing v2 ownership logic in signaling-relay.py"
     with tempfile.TemporaryDirectory() as td:
         owners_file = Path(td) / "device_owners.json"

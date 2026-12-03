@@ -142,14 +142,20 @@ async fn perform_e2ee_hello(
         return Err("远端未响应 E2EE 密钥协商".into());
     }
 
-    let use_v2_kdf = (ack_hdr.flags & frame_flags::E2EE_V2_KDF) != 0;
-    let (mut send_c, mut recv_c) = hs
-        .finish_with_kdf(&ack_raw, token, use_v2_kdf)
-        .map_err(|e| e.to_string())?;
+    if (ack_hdr.flags & frame_flags::E2EE_V2_KDF) == 0 {
+        return Err("远端未启用 E2EE v2 强密钥派生（已拒绝降级连接）".into());
+    }
+    let tok_trimmed = token.trim().to_string();
+    let ack_vec = ack_raw;
+    let (mut send_c, mut recv_c) =
+        tokio::task::spawn_blocking(move || hs.finish_with_kdf(&ack_vec, &tok_trimmed, true))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
 
     let hello = HelloPayload {
         client_name: client_name.to_string(),
-        token: token.to_string(),
+        token: String::new(),
         supports_clip_push: true,
         request_view_only,
     };
@@ -180,7 +186,7 @@ async fn perform_e2ee_hello(
     let ack: HelloAckPayload = serde_json::from_slice(&payload).map_err(|e| e.to_string())?;
     tracing::info!(
         client = %client_name,
-        e2ee_v2 = use_v2_kdf,
+        e2ee_v2 = true,
         view_only = ack.view_only,
         width = ack.width,
         height = ack.height,
@@ -315,6 +321,8 @@ impl RemoteClient {
         let (tx, mut rx) = mpsc::unbounded_channel::<(MsgType, ChannelId, Vec<u8>)>();
         let waiters: RpcWaiters = Arc::new(Mutex::new(HashMap::new()));
         let manual_disconnect = Arc::new(AtomicBool::new(false));
+        let download_cancel = Arc::new(AtomicBool::new(false));
+        let upload_order_notify = Arc::new(Notify::new());
         let cancel = Arc::new(Notify::new());
 
         // 2. Dedicated Lock-Free Encrypted Writer Task
@@ -339,6 +347,8 @@ impl RemoteClient {
         let cancel_rd = cancel.clone();
         let waiters_rd = waiters.clone();
         let manual_disc_rd = manual_disconnect.clone();
+        let dl_cancel_rd = download_cancel.clone();
+        let upload_order_rd = upload_order_notify.clone();
         tokio::spawn(async move {
             loop {
                 let frame_res = tokio::select! {
@@ -399,6 +409,9 @@ impl RemoteClient {
                     }
                 }
             }
+            dl_cancel_rd.store(true, Ordering::Release);
+            waiters_rd.lock().await.clear();
+            upload_order_rd.notify_waiters();
             if !manual_disc_rd.load(Ordering::Acquire) {
                 on_disconnect("远端连接已中断".to_string());
             }
@@ -427,10 +440,10 @@ impl RemoteClient {
             tx,
             waiters,
             upload_states: Mutex::new(HashMap::new()),
-            upload_order_notify: Arc::new(Notify::new()),
+            upload_order_notify,
             remote_w: AtomicU16::new(init_w),
             remote_h: AtomicU16::new(init_h),
-            download_cancel: Arc::new(AtomicBool::new(false)),
+            download_cancel,
             manual_disconnect,
             cancel,
             info,
@@ -1300,6 +1313,12 @@ mod tests {
             .await
             .unwrap();
         assert!(rm.contains("\"ok\":true"));
+
+        // 5a. Shell-free guarded exec (`echo` builtin + `%`/`^` metacharacter block)
+        let ex_ok = client.exec_guarded("echo hello_v121", 3000).await.unwrap();
+        assert!(ex_ok.contains("\"ok\":true") && ex_ok.contains("hello_v121"));
+        let ex_bad = client.exec_guarded("echo %COMSPEC%", 3000).await.unwrap();
+        assert!(ex_bad.contains("\"ok\":false"));
 
         // 5d. Bidirectional E2EE Chat + View-Only password enforcement
         client.send_chat("Viewer", "hello host v1.0").unwrap();

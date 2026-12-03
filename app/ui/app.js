@@ -154,7 +154,7 @@ window.addEventListener('DOMContentLoaded', () => {
   let lockOnDisconnect = false;
   let sessionViewOnly = false;
   let unreadViewerChats = 0;
-  let currentAppVersion = '1.2.0';
+  let currentAppVersion = '1.2.1';
   let latestReleaseUrl = 'https://github.com/MySQL-coder/copytodesk/releases';
   let audioCtx = null;
   let audioRecordDest = null;
@@ -423,7 +423,7 @@ window.addEventListener('DOMContentLoaded', () => {
         connMode,
         connDirect: $('connDirect').value,
         connDevId: $('connDevId').value,
-        connToken: $('connToken').value,
+        connToken: $('connSavePwd').checked ? $('connToken').value : '',
         connSavePwd: $('connSavePwd').checked,
         connViewOnly: $('connViewOnly').checked,
         viewerQuality: $('viewerQuality').value,
@@ -471,8 +471,12 @@ window.addEventListener('DOMContentLoaded', () => {
         if (typeof d.hostExec === 'boolean') $('hostExec').checked = d.hostExec;
         if (typeof d.connDirect === 'string') $('connDirect').value = d.connDirect;
         if (typeof d.connDevId === 'string') $('connDevId').value = d.connDevId;
-        if (typeof d.connToken === 'string') $('connToken').value = d.connToken;
         if (typeof d.connSavePwd === 'boolean') $('connSavePwd').checked = d.connSavePwd;
+        if ($('connSavePwd').checked && typeof d.connToken === 'string') {
+          $('connToken').value = d.connToken;
+        } else {
+          $('connToken').value = '';
+        }
         if (typeof d.connViewOnly === 'boolean') $('connViewOnly').checked = d.connViewOnly;
         if (typeof d.viewerQuality === 'string') $('viewerQuality').value = d.viewerQuality;
         if (typeof d.invertScroll === 'boolean') invertScroll = d.invertScroll;
@@ -1322,38 +1326,9 @@ window.addEventListener('DOMContentLoaded', () => {
     );
   }
 
-  async function runWebFallbackLoop(myToken) {
-    while (connected && webLoopToken === myToken) {
-      const t0 = performance.now();
-      const { maxWidth, quality } = currentQuality();
-      try {
-        const r = await fetch('/api/screenshot', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            deviceId: $('connDevId').value.replace(/\s+/g, ''),
-            token: $('connToken').value,
-            maxWidth: maxWidth || 1280,
-            quality,
-          }),
-        });
-        if (!r.ok) throw new Error(await r.text());
-        origW = Number(r.headers.get('x-orig-w') || 1280);
-        origH = Number(r.headers.get('x-orig-h') || 720);
-        const bmp = await createImageBitmap(await r.blob());
-        if (cvs.width !== bmp.width || cvs.height !== bmp.height) {
-          cvs.width = bmp.width;
-          cvs.height = bmp.height;
-        }
-        ctx.drawImage(bmp, 0, 0);
-        if (typeof bmp.close === 'function') bmp.close();
-        const dt = (performance.now() - t0).toFixed(0);
-        $('hud').textContent = `${origW}×${origH} · ${dt}ms · Web Canvas2D`;
-      } catch (e) {
-        $('hud').textContent = '拉帧失败: ' + e;
-      }
-      await new Promise((r) => setTimeout(r, 260));
-    }
+  async function runWebFallbackLoop(_myToken) {
+    // Retired: browser plaintext proxy mode removed to enforce strict E2EE.
+    connected = false;
   }
 
   function releaseAllRemoteModifiers() {
@@ -1907,25 +1882,8 @@ window.addEventListener('DOMContentLoaded', () => {
   }
 
   function sendMouseNorm(action, button, nx, ny, wheelDelta = 0) {
-    if (!connected || sessionViewOnly) return;
-    if (isTauri && invoke) {
-      invoke('remote_mouse_norm', { action, button, normX: nx, normY: ny, wheelDelta }).catch(() => {});
-    } else if (action === 1) {
-      const x = Math.round((nx / 65535) * origW);
-      const y = Math.round((ny / 65535) * origH);
-      fetch('/api/input', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          deviceId: $('connDevId').value.replace(/\s+/g, ''),
-          token: $('connToken').value,
-          x,
-          y,
-          origW,
-          origH,
-        }),
-      }).catch(() => {});
-    }
+    if (!connected || sessionViewOnly || !isTauri || !invoke) return;
+    invoke('remote_mouse_norm', { action, button, normX: nx, normY: ny, wheelDelta }).catch(() => {});
   }
 
   cvs.addEventListener('contextmenu', (ev) => ev.preventDefault());
@@ -2154,16 +2112,14 @@ window.addEventListener('DOMContentLoaded', () => {
   });
 
   $('btnClipGet').addEventListener('click', async () => {
+    if (!isTauri || !invoke || !connected) {
+      toast('请先在桌面客户端连接远端设备', 'err');
+      return;
+    }
     try {
-      const txt = isTauri
-        ? await invoke('remote_clipboard_get')
-        : (await (await fetch('/api/clipboard', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ deviceId: $('connDevId').value.replace(/\s+/g, ''), token: $('connToken').value, action: 'get' }),
-          })).json()).text;
+      const txt = await invoke('remote_clipboard_get');
       $('clipBox').value = txt || '';
-      if (isTauri && txt) {
+      if (txt) {
         await invoke('local_clipboard_set', { text: txt });
       }
       toast('已拉取远端剪贴板并同步到本机系统', 'ok');
@@ -2173,17 +2129,13 @@ window.addEventListener('DOMContentLoaded', () => {
   });
 
   $('btnClipSet').addEventListener('click', async () => {
+    if (!isTauri || !invoke || !connected) {
+      toast('请先在桌面客户端连接远端设备', 'err');
+      return;
+    }
     try {
       const text = $('clipBox').value;
-      if (isTauri) {
-        await invoke('remote_clipboard_set', { text });
-      } else {
-        await fetch('/api/clipboard', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ deviceId: $('connDevId').value.replace(/\s+/g, ''), token: $('connToken').value, action: 'set', text }),
-        });
-      }
+      await invoke('remote_clipboard_set', { text });
       toast('已写入远端操作系统剪贴板', 'ok');
     } catch (e) {
       toast('剪贴板错误: ' + e, 'err');
@@ -2304,46 +2256,19 @@ window.addEventListener('DOMContentLoaded', () => {
   }
 
   async function downloadRemoteEntry(relPath, fileName) {
-    if (!connected) {
-      toast('请先连接远端设备', 'err');
+    if (!connected || !isTauri || !invoke) {
+      toast('请先在桌面客户端连接远端设备', 'err');
       return;
     }
     try {
       showTransferProgress(`⬇ 正在下载 ${fileName}`, 0, 1, 0, true);
-      if (isTauri && invoke) {
-        const t0 = performance.now();
-        const res = await invoke('remote_download_file', { remotePath: relPath });
-        const sec = Math.max(0.01, (performance.now() - t0) / 1000);
-        const speed = (res.bytes / (1024 * 1024)) / sec;
-        showTransferProgress(`✓ 下载完成 ${fileName}`, res.bytes, res.bytes, speed, false);
-        log(`文件下载成功: ${res.localPath} (${res.bytes} B, SHA256=${res.sha256.slice(0, 16)}...)`);
-        toast(`已保存至 ${res.localPath}`, 'ok');
-      } else {
-        const r = await fetch('/api/files', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            deviceId: $('connDevId').value.replace(/\s+/g, ''),
-            token: $('connToken').value,
-            action: 'download',
-            remotePath: relPath,
-          }),
-        });
-        const res = await r.json();
-        if (!res.ok) throw new Error(res.error || 'Download failed');
-        const bin = atob(res.contentBase64);
-        const u8 = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
-        const blob = new Blob([u8]);
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = fileName;
-        a.click();
-        URL.revokeObjectURL(url);
-        showTransferProgress(`✓ 浏览器已下载 ${fileName}`, res.bytes, res.bytes, 0);
-        toast(`已下载 ${fileName}`, 'ok');
-      }
+      const t0 = performance.now();
+      const res = await invoke('remote_download_file', { remotePath: relPath });
+      const sec = Math.max(0.01, (performance.now() - t0) / 1000);
+      const speed = (res.bytes / (1024 * 1024)) / sec;
+      showTransferProgress(`✓ 下载完成 ${fileName}`, res.bytes, res.bytes, speed, false);
+      log(`文件下载成功: ${res.localPath} (${res.bytes} B, SHA256=${res.sha256.slice(0, 16)}...)`);
+      toast(`已保存至 ${res.localPath}`, 'ok');
     } catch (e) {
       showTransferProgress(`✕ 下载已停止 (${fileName})`, 0, 1, 0, false);
       toast('下载中断: ' + e, 'err');
@@ -2366,19 +2291,9 @@ window.addEventListener('DOMContentLoaded', () => {
   }
 
   async function refreshRemoteDir() {
+    if (!isTauri || !invoke || !connected) return;
     const curDir = $('dirPath').value.trim();
-    const raw = isTauri
-      ? await invoke('remote_list_dir', { remotePath: curDir })
-      : await (await fetch('/api/files', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            deviceId: $('connDevId').value.replace(/\s+/g, ''),
-            token: $('connToken').value,
-            action: 'list',
-            remotePath: curDir,
-          }),
-        })).text();
+    const raw = await invoke('remote_list_dir', { remotePath: curDir });
     const res = JSON.parse(raw);
     const box = $('fileList');
     box.innerHTML = '';
@@ -2683,23 +2598,7 @@ window.addEventListener('DOMContentLoaded', () => {
           log(`分块上传完成: ${remotePath} (${formatBytes(total)})`);
           uploadedFiles++;
         } else {
-          const ab = await file.arrayBuffer();
-          const b64 = uint8ToBase64(new Uint8Array(ab));
-          const r = await fetch('/api/files', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({
-              deviceId: $('connDevId').value.replace(/\s+/g, ''),
-              token: $('connToken').value,
-              action: 'upload',
-              remotePath,
-              contentBase64: b64,
-            }),
-          });
-          const res = await r.json();
-          if (!res.ok) throw new Error(res.error || 'Upload failed');
-          showTransferProgress(`✓ 上传成功 ${relName}`, total, Math.max(1, total), 0, false);
-          uploadedFiles++;
+          throw new Error('请使用 CopyToDesk 桌面客户端进行端到端加密文件上传');
         }
       } catch (e) {
         showTransferProgress(`✕ 上传中断 (${relName})`, 0, 1, 0, false);
@@ -2771,21 +2670,13 @@ window.addEventListener('DOMContentLoaded', () => {
   }
 
   $('btnUpload').addEventListener('click', async () => {
+    if (!isTauri || !invoke || !connected) {
+      toast('请先在桌面客户端连接远端设备', 'err');
+      return;
+    }
     try {
       const b64 = btoa(unescape(encodeURIComponent($('upContent').value)));
-      const raw = isTauri
-        ? await invoke('remote_upload_base64', { remotePath: $('upName').value, contentBase64: b64 })
-        : await (await fetch('/api/files', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({
-              deviceId: $('connDevId').value.replace(/\s+/g, ''),
-              token: $('connToken').value,
-              action: 'upload',
-              remotePath: $('upName').value,
-              contentBase64: b64,
-            }),
-          })).text();
+      const raw = await invoke('remote_upload_base64', { remotePath: $('upName').value, contentBase64: b64 });
       const res = JSON.parse(raw);
       if (res.ok) {
         toast(`文本已保存 (${res.bytes} B, SHA-256 已校验)`, 'ok');
@@ -2799,18 +2690,12 @@ window.addEventListener('DOMContentLoaded', () => {
   });
 
   $('btnExec').addEventListener('click', async () => {
+    if (!isTauri || !invoke || !connected) {
+      $('execOut').textContent = '[提示] 请先在桌面客户端建立 E2EE 远控连接';
+      return;
+    }
     try {
-      const raw = isTauri
-        ? await invoke('remote_exec_guarded', { command: $('execCmd').value })
-        : await (await fetch('/api/exec', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({
-              deviceId: $('connDevId').value.replace(/\s+/g, ''),
-              token: $('connToken').value,
-              command: $('execCmd').value,
-            }),
-          })).text();
+      const raw = await invoke('remote_exec_guarded', { command: $('execCmd').value });
       const res = JSON.parse(raw);
       $('execOut').textContent = res.ok ? (res.stdout || '(无输出)') : `[拦截/错误] ${res.error}`;
     } catch (e) {

@@ -19,6 +19,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import socket
 import sys
@@ -99,6 +100,21 @@ def save_device_owners(owners: dict):
 
 device_owners = load_device_owners()
 TUNNEL_IDLE_TIMEOUT = 300.0
+MAX_OWNED_DEVICES = 50000
+MAX_LINE_BYTES = 4096
+MAX_HTTP_HEADERS = 64
+DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,32}$")
+
+
+def is_valid_device_id(dev_id: str) -> bool:
+    return bool(DEVICE_ID_RE.fullmatch(dev_id or ""))
+
+
+async def read_line_bounded(reader: asyncio.StreamReader, timeout_sec: float) -> bytes:
+    raw = await asyncio.wait_for(reader.readline(), timeout=timeout_sec)
+    if len(raw) > MAX_LINE_BYTES:
+        raise ValueError("Line exceeds MAX_LINE_BYTES")
+    return raw
 
 
 def set_nodelay(writer):
@@ -153,7 +169,7 @@ async def handle_relay_client(reader: asyncio.StreamReader, writer: asyncio.Stre
             await writer.drain()
             writer.close()
             return
-        raw_line = await asyncio.wait_for(reader.readline(), timeout=8.0)
+        raw_line = await read_line_bounded(reader, 8.0)
         if not raw_line:
             writer.close()
             return
@@ -168,6 +184,11 @@ async def handle_relay_client(reader: asyncio.StreamReader, writer: asyncio.Stre
 
         if cmd == "LOOKUP" and len(parts) >= 2:
             device_id = parts[1]
+            if not is_valid_device_id(device_id):
+                writer.write(b"ERR INVALID_ID\n")
+                await writer.drain()
+                writer.close()
+                return
             host_info = hosts.get(device_id)
             if not host_info or host_info["writer"].is_closing():
                 writer.write(b"ERR OFFLINE\n")
@@ -180,20 +201,30 @@ async def handle_relay_client(reader: asyncio.StreamReader, writer: asyncio.Stre
 
         if cmd in ("REGISTER", "REGISTER2") and len(parts) >= 2:
             device_id = parts[1]
+            if not is_valid_device_id(device_id):
+                writer.write(b"ERR INVALID_ID\n")
+                await writer.drain()
+                writer.close()
+                return
             lan_addrs = []
             key_proof = ""
             name_parts = []
             for tok in parts[2:]:
                 up = tok.upper()
                 if up.startswith("LAN="):
-                    lan_addrs = [x.strip() for x in tok[4:].split(",") if x.strip()]
+                    lan_addrs = [x.strip()[:64] for x in tok[4:].split(",") if x.strip()][:8]
                 elif up.startswith("KEY="):
-                    key_proof = tok[4:].strip()
+                    key_proof = tok[4:].strip()[:128]
                 else:
                     name_parts.append(tok)
-            name = " ".join(name_parts) if name_parts else "Host"
+            name = (" ".join(name_parts) if name_parts else "Host")[:64]
 
             existing_owner = device_owners.get(device_id)
+            if existing_owner is None and len(device_owners) >= MAX_OWNED_DEVICES:
+                writer.write(b"ERR CAPACITY\n")
+                await writer.drain()
+                writer.close()
+                return
 
             if cmd == "REGISTER2":
                 # v1.1.0 Challenge-Response device ownership proof (zero static key replay on reconnect)
@@ -207,7 +238,7 @@ async def handle_relay_client(reader: asyncio.StreamReader, writer: asyncio.Stre
                 writer.write(f"CHALLENGE {nonce} {mode}\n".encode("utf-8"))
                 await writer.drain()
                 try:
-                    resp_raw = await asyncio.wait_for(reader.readline(), timeout=8.0)
+                    resp_raw = await read_line_bounded(reader, 8.0)
                 except Exception:
                     writer.close()
                     return
@@ -305,7 +336,7 @@ async def handle_relay_client(reader: asyncio.StreamReader, writer: asyncio.Stre
             )
             try:
                 while True:
-                    hb_raw = await asyncio.wait_for(reader.readline(), timeout=70.0)
+                    hb_raw = await read_line_bounded(reader, 70.0)
                     if not hb_raw:
                         break
                     hb_cmd = hb_raw.decode("utf-8", errors="replace").strip().upper()
@@ -333,6 +364,11 @@ async def handle_relay_client(reader: asyncio.StreamReader, writer: asyncio.Stre
 
         if cmd == "CONNECT" and len(parts) >= 2:
             device_id = parts[1]
+            if not is_valid_device_id(device_id):
+                writer.write(b"ERR INVALID_ID\n")
+                await writer.drain()
+                writer.close()
+                return
             host_info = hosts.get(device_id)
             if not host_info or host_info["writer"].is_closing():
                 writer.write(b"ERR OFFLINE\n")
@@ -341,11 +377,13 @@ async def handle_relay_client(reader: asyncio.StreamReader, writer: asyncio.Stre
                 return
             session_id = secrets.token_hex(6)
             fut = asyncio.get_running_loop().create_future()
+            done_ev = asyncio.Event()
             pending_sessions[session_id] = {
                 "reader": reader,
                 "writer": writer,
                 "deviceId": device_id,
                 "fut": fut,
+                "done": done_ev,
             }
             try:
                 host_info["writer"].write(f"INCOMING {session_id}\n".encode("utf-8"))
@@ -364,14 +402,17 @@ async def handle_relay_client(reader: asyncio.StreamReader, writer: asyncio.Stre
                 await writer.drain()
                 writer.close()
                 return
-            writer.write(b"OK TUNNEL\n")
-            peer = writer.get_extra_info("peername")
-            viewer_ip = str(peer[0]) if peer else "unknown"
-            host_w.write(f"OK TUNNEL {viewer_ip}\n".encode("utf-8"))
-            await writer.drain()
-            await host_w.drain()
-            print(f"[Relay] Tunnel established: session={session_id} device={device_id}", flush=True)
-            await bridge(reader, writer, host_r, host_w)
+            try:
+                writer.write(b"OK TUNNEL\n")
+                peer = writer.get_extra_info("peername")
+                viewer_ip = str(peer[0]) if peer else "unknown"
+                host_w.write(f"OK TUNNEL {viewer_ip}\n".encode("utf-8"))
+                await writer.drain()
+                await host_w.drain()
+                print(f"[Relay] Tunnel established: session={session_id} device={device_id}", flush=True)
+                await bridge(reader, writer, host_r, host_w)
+            finally:
+                done_ev.set()
             return
 
         if cmd == "ACCEPT" and len(parts) >= 2:
@@ -383,8 +424,7 @@ async def handle_relay_client(reader: asyncio.StreamReader, writer: asyncio.Stre
                 writer.close()
                 return
             pending["fut"].set_result((reader, writer))
-            while not writer.is_closing():
-                await asyncio.sleep(1.0)
+            await pending["done"].wait()
             return
 
         writer.write(b"ERR UNKNOWN_CMD\n")
@@ -417,7 +457,7 @@ async def handle_http(reader: asyncio.StreamReader, writer: asyncio.StreamWriter
             await writer.drain()
             writer.close()
             return
-        req_line = await asyncio.wait_for(reader.readline(), timeout=5.0)
+        req_line = await read_line_bounded(reader, 5.0)
         if not req_line:
             writer.close()
             return
@@ -428,10 +468,16 @@ async def handle_http(reader: asyncio.StreamReader, writer: asyncio.StreamWriter
         method, path = parts[0], parts[1].split("?")[0]
         content_len = 0
         req_admin_key = ""
+        hdr_count = 0
         while True:
-            hline = await asyncio.wait_for(reader.readline(), timeout=5.0)
+            hline = await read_line_bounded(reader, 5.0)
             if not hline or hline in (b"\r\n", b"\n"):
                 break
+            hdr_count += 1
+            if hdr_count > MAX_HTTP_HEADERS:
+                writer.write(http_response("431 Request Header Fields Too Large", "text/plain", b"Too Many Headers"))
+                await writer.drain()
+                return
             s = hline.decode("latin1")
             low = s.lower()
             if low.startswith("content-length:"):
@@ -472,7 +518,7 @@ async def handle_http(reader: asyncio.StreamReader, writer: asyncio.StreamWriter
                 ]
                 writer.write(http_response("200 OK", "application/json", json.dumps({"devices": devs, "privacyProtected": False}).encode("utf-8")))
         elif method == "GET" and path == "/api/health":
-            out = {"status": "ok", "version": "1.1.1", "privacyProtected": not ALLOW_PUBLIC_LIST, "onlineHosts": len(hosts), "ownedDevices": len(device_owners), **stats}
+            out = {"status": "ok", "version": "1.2.1", "privacyProtected": not ALLOW_PUBLIC_LIST, "onlineHosts": len(hosts), "ownedDevices": len(device_owners), **stats}
             writer.write(http_response("200 OK", "application/json", json.dumps(out).encode("utf-8")))
         elif method == "POST" and path.startswith("/api/"):
             # Browser mode is retired: hosts require E2EE, and proxying here meant the relay
@@ -507,8 +553,8 @@ async def main():
 
     relay_srv = await asyncio.start_server(handle_relay_client, args.bind, args.relay_port)
     http_srv = await asyncio.start_server(lambda r, w: handle_http(r, w, args.relay_port), args.bind, args.http_port)
-    print(f"[SignalingRelay-Py v1.1.1] TCP Relay listening on {args.bind}:{args.relay_port} (privacy={not ALLOW_PUBLIC_LIST})", flush=True)
-    print(f"[SignalingRelay-Py v1.1.1] HTTP Web Viewer listening on http://{args.bind}:{args.http_port}", flush=True)
+    print(f"[SignalingRelay-Py v1.2.1] TCP Relay listening on {args.bind}:{args.relay_port} (privacy={not ALLOW_PUBLIC_LIST})", flush=True)
+    print(f"[SignalingRelay-Py v1.2.1] HTTP Web Viewer listening on http://{args.bind}:{args.http_port}", flush=True)
     async with relay_srv, http_srv:
         await asyncio.gather(relay_srv.serve_forever(), http_srv.serve_forever())
 

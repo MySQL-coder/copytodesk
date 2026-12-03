@@ -213,13 +213,16 @@ class HostClient {
       type: 'spki',
     });
     const sharedSecret = crypto.diffieHellman({ privateKey, publicKey: hostKeyObj });
-    const useV2 = (this.lastE2eeAckFlags & FLAG_E2EE_V2_KDF) !== 0;
-    const { c2hKey, h2cKey } = deriveE2eeKeys(sharedSecret, clientPub, hostPub, clientSalt, hostSalt, cfg.token, useV2);
+    if ((this.lastE2eeAckFlags & FLAG_E2EE_V2_KDF) === 0) {
+      throw new Error('Host did not negotiate E2EE v2 PBKDF2 KDF (downgrade rejected)');
+    }
+    const cleanToken = String(cfg.token || '').trim();
+    const { c2hKey, h2cKey } = deriveE2eeKeys(sharedSecret, clientPub, hostPub, clientSalt, hostSalt, cleanToken, true);
     this.sendCipher = new AeadDirectionalCipher(c2hKey, 1);
     this.recvCipher = new AeadDirectionalCipher(h2cKey, 2);
 
     const helloWaiter = this.waitFor(MSG.HELLO_ACK, 6000);
-    this.sendFrame(MSG.HELLO, CH.CONTROL, Buffer.from(JSON.stringify({ clientName: 'CopyToDesk-MCP', token: cfg.token }), 'utf8'));
+    this.sendFrame(MSG.HELLO, CH.CONTROL, Buffer.from(JSON.stringify({ clientName: 'CopyToDesk-MCP', token: '' }), 'utf8'));
     const helloAckBytes = await helloWaiter;
     this.ack = JSON.parse(helloAckBytes.toString('utf8'));
     return this.ack;

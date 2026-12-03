@@ -8,17 +8,35 @@ use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+pub(crate) const MAX_UPLOAD_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB safety cap
+
 pub(crate) fn resolve_sandboxed(root: &Path, rel: &str) -> Result<PathBuf, String> {
     let clean = rel.trim_start_matches(['/', '\\']);
-    let mut joined = root.to_path_buf();
+    let mut normal_parts = Vec::new();
     for comp in Path::new(clean).components() {
         match comp {
-            Component::Normal(p) => joined.push(p),
+            Component::Normal(p) => normal_parts.push(p.to_os_string()),
             Component::CurDir => {}
             _ => return Err("Path escapes sandbox fileRoot".into()),
         }
     }
-    Ok(joined)
+
+    let canon_root_opt = root.canonicalize().ok();
+    let mut cur = root.to_path_buf();
+    for part in normal_parts {
+        cur.push(part);
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err("Symlinks and junctions inside sandbox fileRoot are forbidden".into());
+            }
+            if let (Some(ref canon_root), Ok(canon_cur)) = (&canon_root_opt, cur.canonicalize()) {
+                if !canon_cur.starts_with(canon_root) {
+                    return Err("Resolved path escapes canonical sandbox fileRoot".into());
+                }
+            }
+        }
+    }
+    Ok(cur)
 }
 
 pub(crate) fn handle_file_list(root: &Path, rel: &str) -> String {
@@ -96,6 +114,15 @@ pub(crate) struct ActiveUpload {
 }
 
 pub(crate) type ActiveUploads = Arc<std::sync::Mutex<HashMap<String, ActiveUpload>>>;
+pub(crate) type TempZips = Arc<std::sync::Mutex<Vec<PathBuf>>>;
+
+pub(crate) fn cleanup_temp_zips(temp_zips: &TempZips) {
+    if let Ok(mut list) = temp_zips.lock() {
+        for p in list.drain(..) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
 
 pub(crate) fn cleanup_active_uploads(uploads: &ActiveUploads) {
     if let Ok(mut map) = uploads.lock() {
@@ -139,6 +166,20 @@ pub(crate) fn handle_file_upload_chunk(root: &Path, payload: &[u8], uploads: &Ac
 
     let part_path = PathBuf::from(format!("{}.ctdpart", target.to_string_lossy()));
     let chunk = &payload[2 + meta_len..];
+    let end_offset = match meta.offset.checked_add(chunk.len() as u64) {
+        Some(v) => v,
+        None => return serde_json::json!({ "ok": false, "error": "Upload offset overflow" }).to_string(),
+    };
+    if meta.total_size > MAX_UPLOAD_FILE_BYTES
+        || meta.offset > MAX_UPLOAD_FILE_BYTES
+        || end_offset > MAX_UPLOAD_FILE_BYTES
+    {
+        return serde_json::json!({
+            "ok": false,
+            "error": "Upload exceeds 4 GiB file size safety limit"
+        })
+        .to_string();
+    }
     let upload_key = if meta.upload_id.is_empty() {
         meta.path.clone()
     } else {
@@ -237,6 +278,14 @@ pub(crate) fn handle_file_upload_chunk(root: &Path, payload: &[u8], uploads: &Ac
                 }
             };
             if meta.offset > 0 {
+                let existing_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                if meta.offset > existing_len {
+                    return serde_json::json!({
+                        "ok": false,
+                        "error": "Non-contiguous sparse upload offset rejected"
+                    })
+                    .to_string();
+                }
                 if let Err(e) = f.seek(SeekFrom::Start(meta.offset)) {
                     return serde_json::json!({ "ok": false, "error": e.to_string() }).to_string();
                 }
@@ -445,6 +494,7 @@ pub(crate) fn handle_file_action(
     payload: &[u8],
     is_view_only: bool,
     uploads: &ActiveUploads,
+    temp_zips: &TempZips,
 ) -> String {
     let Ok(act) = serde_json::from_slice::<FileActionPayload>(payload) else {
         return serde_json::json!({ "ok": false, "error": "Invalid file action JSON" }).to_string();
@@ -481,14 +531,19 @@ pub(crate) fn handle_file_action(
                 .map(|n| format!("{}.zip", n.to_string_lossy()))
                 .unwrap_or_else(|| "folder.zip".to_string());
             match crate::zip_util::pack_directory_store_zip(&target, &zip_dest) {
-                Ok(bytes) => serde_json::json!({
-                    "ok": true,
-                    "action": "packDirZip",
-                    "zipRelPath": temp_name,
-                    "zipName": folder_name,
-                    "bytes": bytes
-                })
-                .to_string(),
+                Ok(bytes) => {
+                    if let Ok(mut tz) = temp_zips.lock() {
+                        tz.push(zip_dest);
+                    }
+                    serde_json::json!({
+                        "ok": true,
+                        "action": "packDirZip",
+                        "zipRelPath": temp_name,
+                        "zipName": folder_name,
+                        "bytes": bytes
+                    })
+                    .to_string()
+                }
                 Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
             }
         }
@@ -506,7 +561,14 @@ pub(crate) fn handle_file_action(
                 std::fs::remove_file(&target)
             };
             match res {
-                Ok(_) => serde_json::json!({ "ok": true, "action": "delete", "path": clean_rel }).to_string(),
+                Ok(_) => {
+                    if is_temp_zip_cleanup {
+                        if let Ok(mut tz) = temp_zips.lock() {
+                            tz.retain(|p| p != &target);
+                        }
+                    }
+                    serde_json::json!({ "ok": true, "action": "delete", "path": clean_rel }).to_string()
+                }
                 Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
             }
         }
@@ -545,10 +607,18 @@ mod tests {
 
     #[test]
     fn sandbox_path_blocks_traversal() {
-        let root = PathBuf::from("/tmp/ctd_sandbox");
+        let root = std::env::temp_dir().join(format!("ctd_sbx_test_{:08x}", rand::random::<u32>()));
+        std::fs::create_dir_all(&root).unwrap();
         assert!(resolve_sandboxed(&root, "../etc/passwd").is_err());
         assert!(resolve_sandboxed(&root, "sub/../../secret").is_err());
         let ok = resolve_sandboxed(&root, "/docs/report.txt").unwrap();
         assert!(ok.ends_with(Path::new("docs").join("report.txt")));
+        #[cfg(unix)]
+        {
+            let link_path = root.join("escape_link");
+            let _ = std::os::unix::fs::symlink("/etc", &link_path);
+            assert!(resolve_sandboxed(&root, "escape_link/passwd").is_err());
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
