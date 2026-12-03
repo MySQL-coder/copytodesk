@@ -1,4 +1,4 @@
-# CopyToDesk — Clean-Room Cross-Platform Remote Desktop (`v1.3.0`)
+# CopyToDesk — Clean-Room Cross-Platform Remote Desktop (`v1.4.0`)
 
 Clean-Room 跨平台远程控制工作台（**Windows / macOS Universal / Linux**），支持零独立显卡纯 CPU 多核并行复合瓦片推流、端到端加密（E2EE）与局域网 P2P 自动直连竞速。
 
@@ -21,6 +21,7 @@ Clean-Room 跨平台远程控制工作台（**Windows / macOS Universal / Linux*
 - **P7 `v1.0.0` 正式版协作与安全收官**：强制 E2EE 防明文降级 + 14 工具 AI MCP Server 全面升级 `X25519 + ChaCha20-Poly1305` 端到端加密、只读演示密码与会话级「仅观看」权限硬隔离、双端实时加密聊天浮窗（`MsgType::ChatMsg`）、远端整文件夹零依赖流式 `.zip` 打包下载、远程画面一键原画无损 PNG 截屏落盘、应用内在线版本更新检测与一键网络权限自检、公网中继单 IP 防洪泛限流保护。
 - **`v1.0.1 – v1.2.1` 安全加固与性能跃升**：零共享默认凭据（CSPRNG 唯一设备号与随机临时密码）、按来源 IP 隔离防爆破限流、严格 Tauri CSP 与 `E2EE v2` 10 万轮加盐 `PBKDF2-HMAC-SHA256` 密钥拉伸（禁止 `v2->v1` 降级）+ `X25519` 低阶点拒绝、中继 `REGISTER2` 防重放挑战-响应归属认证（`0o600` 持久化 + `SO_KEEPALIVE` 300s 僵尸隧道回收）、无控制端按需零抓屏休眠、多控制端拥塞隔离与双向 4 窗口流水线高速分块上传/下载、无 Shell 参数直传受控执行与符号链接防逃逸沙箱。
 - **`v1.3.0` 开源生态取长补短进阶（CrossDesk + RustDesk + Moonlight 精华融合）**：实时链路与编解码统计面板（路由模式、远端编码微秒耗时、目标/收帧/渲染帧率、实时码率与 RTT）+ `15 / 30 / 60 FPS` 动态帧率在线调速、**DeskHub 可视化伙伴设备墙**（16:9 实时桌面缩略快照 + 并发在线/局域网可达探测 + 办公/家里/服务器分组标签）、临时密码连入**本机交互式弹窗同意模式**（支持允许完整控制 / 降级仅观看 / 拒绝，固定无人值守密码免确认直连）、复用 ChaCha20-Poly1305 会话的 **E2EE 多路复用 TCP 端口转发隧道**（SSH / 数据库 / 内网 Web 本地回环映射）。
+- **`v1.4.0` 零信任免安装浏览器 Web 远控端（WebSocket 二进制隧道 + 浏览器本地 E2EE v2）**：中继服务新增零依赖 RFC 6455 `/ws/tunnel` 二进制盲转发通道（中继零密码、零明文），浏览器前端直接运行完整 `X25519 + 10 万轮加盐 PBKDF2-HMAC-SHA256 + HKDF-SHA256 + ChaCha20-Poly1305` 端到端加解密（自动利用 WebCrypto 硬件加速并兼容纯 HTTP 环境），在任意现代浏览器打开 `http://<relay>:19900` 即可免安装加密远控桌面、收听远端系统声音、双向同步剪贴板与分块传输文件。
 
 ## 仓库结构
 

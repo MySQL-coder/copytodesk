@@ -106,7 +106,7 @@ window.addEventListener('DOMContentLoaded', () => {
     return out;
   }
 
-  function getTauriInvoke() {
+  function getNativeTauriInvoke() {
     if (window.__TAURI__ && window.__TAURI__.core && typeof window.__TAURI__.core.invoke === 'function') {
       return window.__TAURI__.core.invoke;
     }
@@ -116,9 +116,21 @@ window.addEventListener('DOMContentLoaded', () => {
     return null;
   }
 
+  function getTauriInvoke() {
+    const native = getNativeTauriInvoke();
+    if (native) return native;
+    if (window.CopyToDeskWebBridge && typeof window.CopyToDeskWebBridge.invoke === 'function') {
+      return window.CopyToDeskWebBridge.invoke;
+    }
+    return null;
+  }
+
   function getTauriListen() {
     if (window.__TAURI__ && window.__TAURI__.event && typeof window.__TAURI__.event.listen === 'function') {
       return window.__TAURI__.event.listen;
+    }
+    if (window.CopyToDeskWebBridge && typeof window.CopyToDeskWebBridge.listen === 'function') {
+      return window.CopyToDeskWebBridge.listen;
     }
     return null;
   }
@@ -130,9 +142,13 @@ window.addEventListener('DOMContentLoaded', () => {
     if (window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.Channel === 'function') {
       return window.__TAURI_INTERNALS__.Channel;
     }
+    if (window.CopyToDeskWebBridge && typeof window.CopyToDeskWebBridge.Channel === 'function') {
+      return window.CopyToDeskWebBridge.Channel;
+    }
     return null;
   }
 
+  let isDesktopApp = Boolean(getNativeTauriInvoke());
   let invoke = getTauriInvoke();
   let isTauri = Boolean(invoke);
   let localOs = navigator.platform.toLowerCase().includes('mac') ? 'macos' : 'windows';
@@ -155,7 +171,7 @@ window.addEventListener('DOMContentLoaded', () => {
   let lockOnDisconnect = false;
   let sessionViewOnly = false;
   let unreadViewerChats = 0;
-  let currentAppVersion = '1.3.0';
+  let currentAppVersion = '1.4.0';
   let latestReleaseUrl = 'https://github.com/MySQL-coder/copytodesk/releases';
   let audioCtx = null;
   let audioRecordDest = null;
@@ -741,6 +757,9 @@ window.addEventListener('DOMContentLoaded', () => {
   }
 
   function applyConnMode(mode) {
+    if (!isDesktopApp && mode === 'direct' && window.CopyToDeskWebBridge) {
+      mode = 'relay';
+    }
     connMode = mode;
     document.querySelectorAll('.mode-btn').forEach((x) => x.classList.toggle('active', x.dataset.connmode === mode));
     $('fieldDirect').style.display = mode === 'direct' ? 'block' : 'none';
@@ -834,7 +853,7 @@ window.addEventListener('DOMContentLoaded', () => {
     $(id).addEventListener('change', saveSettings);
   }
   $('hostOsAutoStart').addEventListener('change', async () => {
-    if (!isTauri || !invoke) {
+    if (!isDesktopApp || !invoke) {
       $('hostOsAutoStart').checked = false;
       toast('仅桌面安装包支持系统开机自启', 'err');
       return;
@@ -855,12 +874,12 @@ window.addEventListener('DOMContentLoaded', () => {
   });
   $('hostCloseToTray').addEventListener('change', () => {
     saveSettings();
-    if (isTauri && invoke) {
+    if (isDesktopApp && invoke) {
       invoke('set_close_to_tray', { enabled: $('hostCloseToTray').checked }).catch(() => {});
     }
   });
   $('btnOpenSharedRoot').addEventListener('click', async () => {
-    if (!isTauri || !invoke) {
+    if (!isDesktopApp || !invoke) {
       toast('仅桌面端支持打开本机共享目录');
       return;
     }
@@ -879,7 +898,7 @@ window.addEventListener('DOMContentLoaded', () => {
   });
 
   $('btnOpenReleasePage').addEventListener('click', async () => {
-    if (isTauri && invoke) {
+    if (isDesktopApp && invoke) {
       await invoke('open_external_url', { url: latestReleaseUrl }).catch(() => {});
     } else {
       window.open(latestReleaseUrl, '_blank');
@@ -993,7 +1012,7 @@ window.addEventListener('DOMContentLoaded', () => {
   });
 
   async function refreshDevices() {
-    if (isTauri) {
+    if (isDesktopApp) {
       toast('当前中继：' + ($('hostRelay').value.trim() || '未配置'));
       return;
     }
@@ -1041,7 +1060,7 @@ window.addEventListener('DOMContentLoaded', () => {
   $('btnRefreshDevs').addEventListener('click', refreshDevices);
 
   $('btnScanLan').addEventListener('click', async () => {
-    if (!isTauri || !invoke) {
+    if (!isDesktopApp || !invoke) {
       toast('局域网 UDP 广播扫描仅支持桌面安装包环境', 'err');
       return;
     }
@@ -1148,9 +1167,10 @@ window.addEventListener('DOMContentLoaded', () => {
   });
 
   async function startHostService(silent = false) {
+    isDesktopApp = Boolean(getNativeTauriInvoke());
     invoke = getTauriInvoke();
-    if (!invoke) {
-      if (!silent) toast('当前非桌面安装包环境，无法启动本机被控', 'err');
+    if (!isDesktopApp || !invoke) {
+      if (!silent) toast('浏览器零安装模式仅作为主控端运行；如需开启本机被控请下载桌面安装包', 'err');
       return false;
     }
     saveSettings();
@@ -2039,7 +2059,7 @@ window.addEventListener('DOMContentLoaded', () => {
       mr.ondataavailable = (ev) => {
         if (!ev.data || ev.data.size === 0) return;
         const blob = ev.data;
-        if (isTauri && invoke) {
+        if (isDesktopApp && invoke) {
           const isAppend = chunkIdx > 0;
           chunkIdx++;
           recWriteChain = recWriteChain.then(async () => {
@@ -2056,7 +2076,7 @@ window.addEventListener('DOMContentLoaded', () => {
         }
       };
       mr.onstop = () => {
-        if (!isTauri && webFallbackBlobs.length > 0) {
+        if (!isDesktopApp && webFallbackBlobs.length > 0) {
           const full = new Blob(webFallbackBlobs, { type: chosenMime || 'video/webm' });
           const url = URL.createObjectURL(full);
           const a = document.createElement('a');
@@ -2771,8 +2791,8 @@ window.addEventListener('DOMContentLoaded', () => {
   });
 
   $('btnOpenDownloads').addEventListener('click', async () => {
-    if (!isTauri || !invoke) {
-      toast('浏览器模式文件直接保存至系统默认下载目录');
+    if (!isDesktopApp || !invoke) {
+      toast('浏览器模式文件已直接保存至系统默认下载目录');
       return;
     }
     try {
@@ -3105,6 +3125,10 @@ window.addEventListener('DOMContentLoaded', () => {
   });
 
   $('btnAddTunnel').addEventListener('click', async () => {
+    if (!isDesktopApp) {
+      toast('本地 TCP 回环端口监听 (127.0.0.1) 需使用 CopyToDesk 桌面客户端', 'err');
+      return;
+    }
     if (!isTauri || !invoke || !connected) {
       toast('请先连接远程设备后再开启加密端口转发', 'err');
       return;
@@ -3187,9 +3211,10 @@ window.addEventListener('DOMContentLoaded', () => {
     $('displayCode').textContent = formatDeviceCode($('hostDevId').value);
     $('hostAddrHint').textContent = `局域网直连监听：${$('hostBind').value.trim() || '0.0.0.0:19800'}`;
 
-    for (let i = 0; i < 10 && !getTauriInvoke(); i++) {
+    for (let i = 0; i < 10 && !getNativeTauriInvoke(); i++) {
       await new Promise((r) => setTimeout(r, 40));
     }
+    isDesktopApp = Boolean(getNativeTauriInvoke());
     invoke = getTauriInvoke();
     isTauri = Boolean(invoke);
 
@@ -3245,31 +3270,54 @@ window.addEventListener('DOMContentLoaded', () => {
         });
       }
       try {
-        await invoke('set_close_to_tray', { enabled: $('hostCloseToTray').checked }).catch(() => {});
+        if (isDesktopApp) {
+          await invoke('set_close_to_tray', { enabled: $('hostCloseToTray').checked }).catch(() => {});
+        }
         const info = await invoke('get_platform_info');
         localOs = info.os || localOs;
         currentAppVersion = info.version || currentAppVersion;
         updateKeyMapBtn();
-        if (typeof info.osAutoStart === 'boolean') {
-          $('hostOsAutoStart').checked = info.osAutoStart;
-        }
-        if (info.sharedDir && !$('hostFileRoot').value) {
-          $('hostFileRoot').placeholder = `默认持久化至 ${info.sharedDir}`;
-        }
-        $('modeSubtitle').textContent = `Tauri 2 · ${info.os}/${info.arch}`;
-        $('engineDot').className = 'dot ok';
-        $('engineText').textContent = `原生引擎就绪 v${info.version}`;
-        log(`Tauri 2 引擎就绪 (${info.os}/${info.arch} v${info.version})`);
-        if (savedDevices.length > 0) {
-          probeSavedBook(true);
-        }
-        const bootMinimized = Boolean(info.launchedMinimized);
-        if ((bootMinimized || $('hostAutoStart').checked) && !hostRunning) {
-          log(bootMinimized ? '开机静默自启：正在后台开启被控服务...' : '检测到已勾选「启动时自动开启被控服务」，正在自动启动...');
-          await startHostService(bootMinimized);
-        }
-        if (bootMinimized) {
-          await invoke('hide_to_tray').catch(() => {});
+        if (isDesktopApp) {
+          if (typeof info.osAutoStart === 'boolean') {
+            $('hostOsAutoStart').checked = info.osAutoStart;
+          }
+          if (info.sharedDir && !$('hostFileRoot').value) {
+            $('hostFileRoot').placeholder = `默认持久化至 ${info.sharedDir}`;
+          }
+          $('modeSubtitle').textContent = `Tauri 2 · ${info.os}/${info.arch}`;
+          $('engineDot').className = 'dot ok';
+          $('engineText').textContent = `原生引擎就绪 v${info.version}`;
+          log(`Tauri 2 引擎就绪 (${info.os}/${info.arch} v${info.version})`);
+          if (savedDevices.length > 0) {
+            probeSavedBook(true);
+          }
+          const bootMinimized = Boolean(info.launchedMinimized);
+          if ((bootMinimized || $('hostAutoStart').checked) && !hostRunning) {
+            log(bootMinimized ? '开机静默自启：正在后台开启被控服务...' : '检测到已勾选「启动时自动开启被控服务」，正在自动启动...');
+            await startHostService(bootMinimized);
+          }
+          if (bootMinimized) {
+            await invoke('hide_to_tray').catch(() => {});
+          }
+        } else {
+          // CrossDesk-style Zero-Trust Browser E2EE v2 Client Mode
+          $('modeSubtitle').textContent = 'Web 零信任 E2EE v2';
+          $('engineDot').className = 'dot ok';
+          $('engineText').textContent = `Web E2EE 就绪 v${info.version}`;
+          $('btnStartHost').disabled = true;
+          $('btnStartHost').textContent = '仅桌面端支持被控';
+          $('hostBadge').textContent = '零安装 Web 主控端';
+          $('hostBadge').className = 'badge blue';
+          $('captureInfoBadge').textContent = '浏览器免安装远控';
+          $('hostAddrHint').textContent = '🔒 零信任浏览器端到端加密已启用（X25519 + 10万轮 PBKDF2 + ChaCha20-Poly1305 在浏览器本地完成，中继零明文）；开启本机被控请下载桌面安装包。';
+          document.querySelectorAll('.mode-btn[data-connmode="direct"]').forEach((b) => {
+            b.style.display = 'none';
+          });
+          applyConnMode('relay');
+          log(`零信任浏览器 E2EE v2 引擎就绪 (v${info.version})：支持免安装设备码加密远控、声音、文件与剪贴板`);
+          if (savedDevices.length > 0) {
+            probeSavedBook(true);
+          }
         }
       } catch (e) {
         $('engineDot').className = 'dot warn';

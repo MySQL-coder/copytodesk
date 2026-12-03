@@ -14,6 +14,7 @@ Protocol-identical to `signaling-relay.mjs`:
 """
 import argparse
 import asyncio
+import base64
 import datetime
 import hashlib
 import hmac
@@ -22,8 +23,10 @@ import os
 import re
 import secrets
 import socket
+import struct
 import sys
 import time
+import urllib.parse
 from collections import deque
 
 MAGIC = 0x31445443  # "CTD1" LE
@@ -103,6 +106,8 @@ TUNNEL_IDLE_TIMEOUT = 300.0
 MAX_OWNED_DEVICES = 50000
 MAX_LINE_BYTES = 4096
 MAX_HTTP_HEADERS = 64
+MAX_WS_FRAME_BYTES = 4 * 1024 * 1024
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,32}$")
 
 
@@ -450,6 +455,170 @@ def http_response(status_line, content_type, body: bytes, extra_headers=None):
     return ("\r\n".join(hdrs) + "\r\n\r\n").encode("utf-8") + body
 
 
+def ws_encode_frame(opcode: int, payload: bytes) -> bytes:
+    b0 = 0x80 | (opcode & 0x0F)
+    n = len(payload)
+    if n < 126:
+        return bytes([b0, n]) + payload
+    if n < 65536:
+        return struct.pack("!BBH", b0, 126, n) + payload
+    return struct.pack("!BBQ", b0, 127, n) + payload
+
+
+async def ws_send_close(writer: asyncio.StreamWriter, code: int, reason: str):
+    try:
+        body = struct.pack("!H", code) + reason.encode("utf-8")[:96]
+        writer.write(ws_encode_frame(0x8, body))
+        await writer.drain()
+    except Exception:
+        pass
+
+
+def ws_unmask(data: bytes, mask4: bytes) -> bytes:
+    if not data:
+        return b""
+    n = len(data)
+    rep = (mask4 * ((n + 3) // 4))[:n]
+    return (int.from_bytes(data, "big") ^ int.from_bytes(rep, "big")).to_bytes(n, "big")
+
+
+async def ws_read_frame(reader: asyncio.StreamReader):
+    hdr = await asyncio.wait_for(reader.readexactly(2), timeout=TUNNEL_IDLE_TIMEOUT)
+    b0, b1 = hdr[0], hdr[1]
+    opcode = b0 & 0x0F
+    masked = (b1 & 0x80) != 0
+    if not masked:
+        return None
+    plen = b1 & 0x7F
+    if plen == 126:
+        plen = struct.unpack("!H", await asyncio.wait_for(reader.readexactly(2), timeout=10.0))[0]
+    elif plen == 127:
+        plen = struct.unpack("!Q", await asyncio.wait_for(reader.readexactly(8), timeout=10.0))[0]
+    if plen > MAX_WS_FRAME_BYTES:
+        raise ValueError("WebSocket frame exceeds MAX_WS_FRAME_BYTES")
+    mask4 = await asyncio.wait_for(reader.readexactly(4), timeout=10.0)
+    raw = await asyncio.wait_for(reader.readexactly(plen), timeout=30.0) if plen > 0 else b""
+    return opcode, ws_unmask(raw, mask4)
+
+
+async def pipe_ws_to_tcp(ws_reader: asyncio.StreamReader, ws_writer: asyncio.StreamWriter, tcp_writer: asyncio.StreamWriter):
+    try:
+        while True:
+            item = await ws_read_frame(ws_reader)
+            if item is None:
+                break
+            opcode, data = item
+            if opcode == 0x8:  # Close
+                break
+            if opcode == 0x9:  # Ping -> Pong
+                ws_writer.write(ws_encode_frame(0xA, data[:125]))
+                await ws_writer.drain()
+                continue
+            if opcode in (0x2, 0x0) and data:
+                stats["totalBytesRelayed"] += len(data)
+                tcp_writer.write(data)
+                await tcp_writer.drain()
+    except Exception:
+        pass
+    finally:
+        try:
+            tcp_writer.close()
+        except Exception:
+            pass
+
+
+async def pipe_tcp_to_ws(tcp_reader: asyncio.StreamReader, ws_writer: asyncio.StreamWriter):
+    try:
+        while True:
+            chunk = await asyncio.wait_for(tcp_reader.read(65536), timeout=TUNNEL_IDLE_TIMEOUT)
+            if not chunk:
+                break
+            stats["totalBytesRelayed"] += len(chunk)
+            ws_writer.write(ws_encode_frame(0x2, chunk))
+            await ws_writer.drain()
+    except Exception:
+        pass
+    finally:
+        await ws_send_close(ws_writer, 1000, "HOST_CLOSED")
+        try:
+            ws_writer.close()
+        except Exception:
+            pass
+
+
+async def bridge_ws_tcp(ws_r, ws_w, tcp_r, tcp_w):
+    stats["totalTunnels"] += 1
+    set_nodelay(ws_w)
+    set_nodelay(tcp_w)
+    t1 = asyncio.create_task(pipe_ws_to_tcp(ws_r, ws_w, tcp_w))
+    t2 = asyncio.create_task(pipe_tcp_to_ws(tcp_r, ws_w))
+    await asyncio.wait([t1, t2], return_when=asyncio.FIRST_COMPLETED)
+    for t in (t1, t2):
+        t.cancel()
+    for w in (ws_w, tcp_w):
+        try:
+            w.close()
+        except Exception:
+            pass
+
+
+async def handle_ws_tunnel(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, device_id: str, ws_key: str):
+    accept_val = base64.b64encode(hashlib.sha1((ws_key + WS_GUID).encode("ascii")).digest()).decode("ascii")
+    upgrade_resp = (
+        "HTTP/1.1 101 Switching Protocols\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Accept: {accept_val}\r\n\r\n"
+    ).encode("ascii")
+    writer.write(upgrade_resp)
+    await writer.drain()
+
+    if not is_valid_device_id(device_id):
+        await ws_send_close(writer, 4400, "INVALID_ID")
+        return
+    host_info = hosts.get(device_id)
+    if not host_info or host_info["writer"].is_closing():
+        await ws_send_close(writer, 4404, "DEVICE_OFFLINE")
+        return
+
+    session_id = secrets.token_hex(6)
+    fut = asyncio.get_running_loop().create_future()
+    done_ev = asyncio.Event()
+    pending_sessions[session_id] = {
+        "reader": reader,
+        "writer": writer,
+        "deviceId": device_id,
+        "fut": fut,
+        "done": done_ev,
+    }
+    try:
+        host_info["writer"].write(f"INCOMING {session_id}\n".encode("utf-8"))
+        await host_info["writer"].drain()
+    except Exception:
+        pending_sessions.pop(session_id, None)
+        await ws_send_close(writer, 4502, "HOST_UNREACHABLE")
+        return
+
+    try:
+        host_r, host_w = await asyncio.wait_for(fut, timeout=8.0)
+    except asyncio.TimeoutError:
+        pending_sessions.pop(session_id, None)
+        await ws_send_close(writer, 4504, "TIMEOUT")
+        return
+
+    try:
+        peer = writer.get_extra_info("peername")
+        viewer_ip = str(peer[0]) if peer else "unknown"
+        host_w.write(f"OK TUNNEL {viewer_ip}\n".encode("utf-8"))
+        await host_w.drain()
+        writer.write(ws_encode_frame(0x1, b'{"ready":true}'))
+        await writer.drain()
+        print(f"[Relay] WebSocket E2EE Tunnel established: session={session_id} device={device_id}", flush=True)
+        await bridge_ws_tcp(reader, writer, host_r, host_w)
+    finally:
+        done_ev.set()
+
+
 async def handle_http(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, relay_port: int):
     try:
         if not allow_peer_ip(writer.get_extra_info("peername")):
@@ -465,9 +634,12 @@ async def handle_http(reader: asyncio.StreamReader, writer: asyncio.StreamWriter
         if len(parts) < 2:
             writer.close()
             return
-        method, path = parts[0], parts[1].split("?")[0]
+        method = parts[0]
+        path, _, query_str = parts[1].partition("?")
         content_len = 0
         req_admin_key = ""
+        upgrade_hdr = ""
+        ws_key = ""
         hdr_count = 0
         while True:
             hline = await read_line_bounded(reader, 5.0)
@@ -484,6 +656,10 @@ async def handle_http(reader: asyncio.StreamReader, writer: asyncio.StreamWriter
                 content_len = int(s.split(":", 1)[1].strip())
             elif low.startswith("x-admin-key:"):
                 req_admin_key = s.split(":", 1)[1].strip()
+            elif low.startswith("upgrade:"):
+                upgrade_hdr = s.split(":", 1)[1].strip()
+            elif low.startswith("sec-websocket-key:"):
+                ws_key = s.split(":", 1)[1].strip()
         if content_len < 0 or content_len > 65536:
             writer.write(http_response("413 Payload Too Large", "text/plain", b"Payload Too Large"))
             await writer.drain()
@@ -491,14 +667,37 @@ async def handle_http(reader: asyncio.StreamReader, writer: asyncio.StreamWriter
         if content_len > 0:
             await asyncio.wait_for(reader.readexactly(content_len), timeout=10.0)
 
+        if method == "GET" and path == "/ws/tunnel":
+            if upgrade_hdr.lower() != "websocket" or not (16 <= len(ws_key) <= 64):
+                writer.write(http_response("400 Bad Request", "text/plain", b"Expected WebSocket Upgrade"))
+                await writer.drain()
+                return
+            qs = urllib.parse.parse_qs(query_str)
+            dev_id = (qs.get("deviceId") or [""])[0].strip()
+            await handle_ws_tunnel(reader, writer, dev_id, ws_key)
+            return
+
         if method == "GET" and path == "/":
             p = os.path.join(UI_DIR, "index.html")
             data = open(p, "rb").read() if os.path.exists(p) else b"<h1>CopyToDesk Relay Online</h1>"
             writer.write(http_response("200 OK", "text/html; charset=utf-8", data))
+        elif method == "GET" and path == "/web-e2ee.js":
+            p = os.path.join(UI_DIR, "web-e2ee.js")
+            data = open(p, "rb").read() if os.path.exists(p) else b""
+            writer.write(http_response("200 OK", "application/javascript; charset=utf-8", data))
         elif method == "GET" and path == "/app.js":
             p = os.path.join(UI_DIR, "app.js")
             data = open(p, "rb").read() if os.path.exists(p) else b""
             writer.write(http_response("200 OK", "application/javascript; charset=utf-8", data))
+        elif method == "GET" and path == "/api/lookup":
+            qs = urllib.parse.parse_qs(query_str)
+            dev_id = (qs.get("deviceId") or [""])[0].strip()
+            if not is_valid_device_id(dev_id):
+                writer.write(http_response("400 Bad Request", "application/json", b'{"ok":false,"online":false}'))
+            else:
+                h = hosts.get(dev_id)
+                online = bool(h and not h["writer"].is_closing())
+                writer.write(http_response("200 OK", "application/json", json.dumps({"ok": True, "online": online}).encode("utf-8")))
         elif method == "GET" and path == "/api/devices":
             can_list = ALLOW_PUBLIC_LIST or (bool(ADMIN_KEY) and secrets.compare_digest(req_admin_key, ADMIN_KEY))
             if not can_list:
@@ -518,12 +717,11 @@ async def handle_http(reader: asyncio.StreamReader, writer: asyncio.StreamWriter
                 ]
                 writer.write(http_response("200 OK", "application/json", json.dumps({"devices": devs, "privacyProtected": False}).encode("utf-8")))
         elif method == "GET" and path == "/api/health":
-            out = {"status": "ok", "version": "1.3.0", "privacyProtected": not ALLOW_PUBLIC_LIST, "onlineHosts": len(hosts), "ownedDevices": len(device_owners), **stats}
+            out = {"status": "ok", "version": "1.4.0", "wsTunnel": True, "privacyProtected": not ALLOW_PUBLIC_LIST, "onlineHosts": len(hosts), "ownedDevices": len(device_owners), **stats}
             writer.write(http_response("200 OK", "application/json", json.dumps(out).encode("utf-8")))
         elif method == "POST" and path.startswith("/api/"):
-            # Browser mode is retired: hosts require E2EE, and proxying here meant the relay
-            # received access passwords in clear text.
-            msg = {"ok": False, "error": "browser_mode_retired", "message": "浏览器零安装模式已停用：被控端强制端到端加密，中继不再代理明文会话。请使用 CopyToDesk 桌面客户端。"}
+            # Legacy plaintext HTTP /api/* proxy stays retired: Browser Web Client v1.4.0+ uses /ws/tunnel E2EE v2.
+            msg = {"ok": False, "error": "use_ws_e2ee_tunnel", "message": "明文 HTTP API 已停用；v1.4.0+ 浏览器客户端已升级为 /ws/tunnel 零信任端到端加密隧道。"}
             writer.write(http_response("410 Gone", "application/json; charset=utf-8", json.dumps(msg, ensure_ascii=False).encode("utf-8")))
         else:
             writer.write(http_response("404 Not Found", "text/plain", b"Not Found"))
@@ -553,8 +751,8 @@ async def main():
 
     relay_srv = await asyncio.start_server(handle_relay_client, args.bind, args.relay_port)
     http_srv = await asyncio.start_server(lambda r, w: handle_http(r, w, args.relay_port), args.bind, args.http_port)
-    print(f"[SignalingRelay-Py v1.3.0] TCP Relay listening on {args.bind}:{args.relay_port} (privacy={not ALLOW_PUBLIC_LIST})", flush=True)
-    print(f"[SignalingRelay-Py v1.3.0] HTTP Web Viewer listening on http://{args.bind}:{args.http_port}", flush=True)
+    print(f"[SignalingRelay-Py v1.4.0] TCP Relay listening on {args.bind}:{args.relay_port} (privacy={not ALLOW_PUBLIC_LIST})", flush=True)
+    print(f"[SignalingRelay-Py v1.4.0] Zero-Trust Web E2EE Viewer & WS Tunnel listening on http://{args.bind}:{args.http_port}", flush=True)
     async with relay_srv, http_srv:
         await asyncio.gather(relay_srv.serve_forever(), http_srv.serve_forever())
 

@@ -72,9 +72,11 @@ def main() -> None:
     inline_handlers = re.findall(r"\bon[a-z]+\s*=", html, flags=re.I)
     assert not inline_handlers, f"Inline event handlers found in index.html: {inline_handlers}"
     scripts = re.findall(r"<script\b([^>]*)>(.*?)</script>", html, flags=re.I | re.S)
-    assert len(scripts) == 1 and 'src="./app.js"' in scripts[0][0] and scripts[0][1].strip() == "", (
-        f"Unexpected script tags in index.html: {scripts}"
-    )
+    expected_srcs = ['./web-e2ee.js', './app.js']
+    assert len(scripts) == len(expected_srcs) and all(
+        f'src="{exp}"' in scripts[i][0] and scripts[i][1].strip() == ""
+        for i, exp in enumerate(expected_srcs)
+    ), f"Unexpected script tags in index.html: {scripts}"
 
     html_ids = set(re.findall(r'\bid="([^"]+)"', html))
     js_ids = set(re.findall(r"\$\(\s*'([^']+)'\s*\)", js))
@@ -120,14 +122,15 @@ def main() -> None:
         assert reloaded == sample, f"v2 device_owners reload mismatch: {reloaded}"
     print("[OK] signaling-relay.py syntax & v2 device_owners persistence verified")
 
-    # 6. Node.js syntax & MCP E2EE v1/v2 self-test (when node is available)
+    # 6. Node.js syntax & MCP + Browser Web E2EE v2 self-tests (when node is available)
     if shutil.which("node"):
-        for js_file in ["app/ui/app.js", "mvp/mcp-server/index.mjs"]:
+        for js_file in ["app/ui/web-e2ee.js", "app/ui/app.js", "mvp/mcp-server/index.mjs"]:
             subprocess.run(["node", "--check", str(ROOT / js_file)], check=True)
             print(f"[OK] node --check passed: {js_file}")
         subprocess.run(["node", str(ROOT / "mvp/mcp-server/index.mjs"), "--selftest-e2ee"], check=True)
+        subprocess.run(["node", str(ROOT / "app/ui/web-e2ee.js"), "--selftest-web-e2ee"], check=True)
     else:
-        print("[SKIP] node not installed; skipped JS syntax & MCP E2EE self-test")
+        print("[SKIP] node not installed; skipped JS syntax & E2EE self-tests")
 
 
 if __name__ == "__main__":
