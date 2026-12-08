@@ -6,9 +6,10 @@
 use crate::host::{send_locked, WriterGuard};
 use ctd_protocol::{ChannelId, MsgType, TunnelOpenAckPayload, TunnelOpenPayload};
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{lookup_host, TcpStream};
 use tokio::sync::{mpsc, Mutex};
 use tokio::time::{timeout, Duration};
 
@@ -26,10 +27,37 @@ pub(crate) async fn cleanup_all_tunnels(table: &HostTunnelTable) {
 }
 
 fn is_valid_tunnel_host(h: &str) -> bool {
+    let low = h.to_ascii_lowercase();
+    if low == "metadata.google.internal" || low == "metadata" || low == "instance-data" {
+        return false;
+    }
     !h.is_empty()
         && h.len() <= 128
         && h.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '_'))
+}
+
+/// Blocks cloud instance metadata endpoints (AWS/GCP/Azure `169.254.169.254`, Alibaba Cloud
+/// `100.100.100.200`, AWS IPv6 `fd00:ec2::254`), link-local, unspecified, broadcast, and multicast IPs.
+pub(crate) fn is_blocked_tunnel_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4 == Ipv4Addr::new(100, 100, 100, 200)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return is_blocked_tunnel_ip(IpAddr::V4(mapped_v4));
+            }
+            let segs = v6.segments();
+            let is_link_local_v6 = (segs[0] & 0xffc0) == 0xfe80;
+            let is_aws_imds_v6 = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+            v6.is_unspecified() || v6.is_multicast() || is_link_local_v6 || is_aws_imds_v6
+        }
+    }
 }
 
 async fn send_open_ack(wr: &WriterGuard, tunnel_id: u32, ok: bool, error: impl Into<String>) {
@@ -72,11 +100,34 @@ pub(crate) async fn handle_tunnel_open(
         return;
     }
 
-    let conn_res = timeout(
-        Duration::from_secs(4),
-        TcpStream::connect((host_trim.as_str(), req.target_port)),
+    let resolved: Vec<SocketAddr> = match timeout(
+        Duration::from_secs(3),
+        lookup_host((host_trim.as_str(), req.target_port)),
     )
-    .await;
+    .await
+    {
+        Ok(Ok(iter)) => iter.collect(),
+        Ok(Err(e)) => {
+            send_open_ack(wr, req.tunnel_id, false, format!("目标地址解析失败: {e}")).await;
+            return;
+        }
+        Err(_) => {
+            send_open_ack(wr, req.tunnel_id, false, "目标地址解析超时").await;
+            return;
+        }
+    };
+    if resolved.is_empty() || resolved.iter().any(|sa| is_blocked_tunnel_ip(sa.ip())) {
+        send_open_ack(
+            wr,
+            req.tunnel_id,
+            false,
+            "安全策略已拦截云元数据或链路本地保留地址",
+        )
+        .await;
+        return;
+    }
+
+    let conn_res = timeout(Duration::from_secs(4), TcpStream::connect(&resolved[..])).await;
     let stream = match conn_res {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
@@ -158,4 +209,25 @@ pub(crate) async fn handle_tunnel_close(table: &HostTunnelTable, payload: &[u8])
     }
     let tid = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
     table.lock().await.remove(&tid);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_cloud_metadata_and_link_local_tunnel_targets() {
+        assert!(is_blocked_tunnel_ip("169.254.169.254".parse().unwrap()));
+        assert!(is_blocked_tunnel_ip("100.100.100.200".parse().unwrap()));
+        assert!(is_blocked_tunnel_ip("0.0.0.0".parse().unwrap()));
+        assert!(is_blocked_tunnel_ip("fe80::1".parse().unwrap()));
+        assert!(is_blocked_tunnel_ip("fd00:ec2::254".parse().unwrap()));
+        assert!(is_blocked_tunnel_ip("::ffff:169.254.169.254".parse().unwrap()));
+        assert!(!is_valid_tunnel_host("metadata.google.internal"));
+
+        assert!(!is_blocked_tunnel_ip("127.0.0.1".parse().unwrap()));
+        assert!(!is_blocked_tunnel_ip("::1".parse().unwrap()));
+        assert!(!is_blocked_tunnel_ip("192.168.1.50".parse().unwrap()));
+        assert!(is_valid_tunnel_host("127.0.0.1"));
+    }
 }

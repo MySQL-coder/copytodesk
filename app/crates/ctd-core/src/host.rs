@@ -234,6 +234,9 @@ struct SharedState {
     force_keyframe: AtomicBool,
     last_lag_kf_ms: AtomicU64,
     has_captured_frame: AtomicBool,
+    snapshot_req: AtomicBool,
+    snapshot_ready: Notify,
+    session_stream_prefs: std::sync::Mutex<HashMap<String, (u32, u8, u8)>>,
     stream_max_w: AtomicU32,
     stream_quality: AtomicU8,
     stream_fps: AtomicU8,
@@ -401,6 +404,9 @@ impl HostHandle {
             force_keyframe: AtomicBool::new(true),
             last_lag_kf_ms: AtomicU64::new(0),
             has_captured_frame: AtomicBool::new(false),
+            snapshot_req: AtomicBool::new(false),
+            snapshot_ready: Notify::new(),
+            session_stream_prefs: std::sync::Mutex::new(HashMap::new()),
             running: running.clone(),
             cap_thread: std::sync::OnceLock::new(),
             audio_thread: std::sync::OnceLock::new(),
@@ -477,10 +483,11 @@ impl HostHandle {
                     }
                 }
 
-                let has_subscribers = cap_state.frame_tx.receiver_count() > 0;
+                let want_snap = cap_state.snapshot_req.load(Ordering::Acquire);
+                let has_subscribers = cap_state.frame_tx.receiver_count() > 0 || want_snap;
 
                 // v1.0.2 P1: True on-demand idle sleep — zero OS screen capture or RGBA copies when 0 viewers are connected.
-                // Any connecting viewer, monitor switch, or stop() calls wake_capturer() (Thread::unpark) for <1ms wakeup.
+                // Any connecting viewer, monitor switch, screenshot RPC, or stop() calls wake_capturer() (Thread::unpark) for <1ms wakeup.
                 if !has_subscribers {
                     if was_active {
                         was_active = false;
@@ -504,13 +511,20 @@ impl HostHandle {
                 }
 
                 if capturer.capture_rgba(&mut raw_buf) {
-                    if let Ok(mut guard) = cap_state.latest_rgba.try_write() {
-                        if guard.len() != raw_buf.len() {
-                            *guard = raw_buf.clone();
-                        } else {
-                            guard.clone_from(&raw_buf);
+                    // v1.5.0 P1: Zero-copy hot capture loop — only copy full RGBA into `latest_rgba`
+                    // on the initial frame or when an explicit `ScreenshotReq` sets `snapshot_req`.
+                    let need_store = cap_state.snapshot_req.swap(false, Ordering::AcqRel)
+                        || !cap_state.has_captured_frame.load(Ordering::Relaxed);
+                    if need_store {
+                        if let Ok(mut guard) = cap_state.latest_rgba.try_write() {
+                            if guard.len() != raw_buf.len() {
+                                *guard = raw_buf.clone();
+                            } else {
+                                guard.clone_from(&raw_buf);
+                            }
+                            cap_state.has_captured_frame.store(true, Ordering::Release);
+                            cap_state.snapshot_ready.notify_waiters();
                         }
-                        cap_state.has_captured_frame.store(true, Ordering::Release);
                     }
                     let max_w = cap_state.stream_max_w.load(Ordering::Relaxed);
                     let q = cap_state.stream_quality.load(Ordering::Relaxed);
@@ -1299,11 +1313,13 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream, source: Strin
                 if payload.len() >= 3 {
                     let mw = u16::from_le_bytes([payload[0], payload[1]]) as u32;
                     let q = payload[2].clamp(30, 92);
-                    state.stream_max_w.store(mw, Ordering::Relaxed);
-                    state.stream_quality.store(q, Ordering::Relaxed);
-                    if payload.len() >= 4 && payload[3] >= 5 {
-                        state.stream_fps.store(payload[3].clamp(5, 60), Ordering::Relaxed);
-                    }
+                    let prev_fps = state.stream_fps.load(Ordering::Relaxed);
+                    let fps = if payload.len() >= 4 && payload[3] >= 5 {
+                        payload[3].clamp(5, 60)
+                    } else {
+                        prev_fps
+                    };
+                    update_session_stream_pref(&state, &session_id, Some((mw, q, fps)));
                 }
                 state.force_keyframe.store(true, Ordering::Release);
                 state.wake_capturer();
@@ -1379,15 +1395,10 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream, source: Strin
                 let max_w = u16::from_le_bytes([payload[0], payload[1]]) as u32;
                 let quality = payload[2];
                 let as_png = payload[3] == 1;
-                if !state.has_captured_frame.load(Ordering::Acquire) {
-                    state.wake_capturer();
-                    for _ in 0..20 {
-                        if state.has_captured_frame.load(Ordering::Acquire) {
-                            break;
-                        }
-                        sleep(Duration::from_millis(10)).await;
-                    }
-                }
+                let snap_wait = state.snapshot_ready.notified();
+                state.snapshot_req.store(true, Ordering::Release);
+                state.wake_capturer();
+                let _ = tokio::time::timeout(Duration::from_millis(260), snap_wait).await;
                 let rgba = state.latest_rgba.read().await.clone();
                 let w = state.width.load(Ordering::Relaxed);
                 let h = state.height.load(Ordering::Relaxed);
@@ -1677,6 +1688,7 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream, source: Strin
                 Some(v.saturating_sub(1))
             });
     }
+    update_session_stream_pref(&state, &session_id, None);
     let no_sessions_left = if let Ok(mut sg) = state.active_sessions.write() {
         sg.remove(&session_id);
         sg.is_empty()
@@ -1686,6 +1698,39 @@ async fn handle_client(state: Arc<SharedState>, stream: TcpStream, source: Strin
     if no_sessions_left {
         let _ = apply_privacy_state(&state, false);
     }
+}
+
+/// Computes the conservative common floor across all connected viewers (`min(max_w)`, `min(quality)`,
+/// `min(fps)`), preventing resolution ping-pong storms when fast LAN and slow WAN viewers coexist.
+fn update_session_stream_pref(
+    state: &SharedState,
+    session_id: &str,
+    pref: Option<(u32, u8, u8)>,
+) {
+    let Ok(mut map) = state.session_stream_prefs.lock() else {
+        return;
+    };
+    if let Some((mw, q, fps)) = pref {
+        map.insert(session_id.to_string(), (mw, q, fps));
+    } else {
+        map.remove(session_id);
+    }
+    if map.is_empty() {
+        return;
+    }
+    let mut min_mw_eff = u32::MAX;
+    let mut min_q = 92u8;
+    let mut min_fps = 60u8;
+    for &(mw, q, fps) in map.values() {
+        let eff_mw = if mw == 0 { u32::MAX } else { mw };
+        min_mw_eff = min_mw_eff.min(eff_mw);
+        min_q = min_q.min(q);
+        min_fps = min_fps.min(fps);
+    }
+    let final_mw = if min_mw_eff == u32::MAX { 0 } else { min_mw_eff };
+    state.stream_max_w.store(final_mw, Ordering::Relaxed);
+    state.stream_quality.store(min_q, Ordering::Relaxed);
+    state.stream_fps.store(min_fps.clamp(5, 60), Ordering::Relaxed);
 }
 
 pub(crate) async fn send_locked(

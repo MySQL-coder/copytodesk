@@ -25,18 +25,26 @@
   }
   * { box-sizing: border-box; user-select: none; }
   input, textarea, .selectable { user-select: text; }
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.42); border-radius: 999px; }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(100, 116, 139, 0.68); }
   body {
-    margin: 0; height: 100vh; display: flex; overflow: hidden;
+    margin: 0; width: 100vw; height: 100vh; display: flex; overflow: hidden;
     background: var(--bg); color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
     -webkit-font-smoothing: antialiased;
   }
 
-  /* Left Navigation Rail */
+  /* Left Navigation Rail (zjdesk-inspired clean 188px workbench sidebar) */
   .rail {
-    width: 212px; flex-shrink: 0; background: var(--sidebar);
+    width: 188px; flex-shrink: 0; background: var(--sidebar);
     border-right: 1px solid var(--border);
-    display: flex; flex-direction: column; padding: 18px 14px 14px;
+    display: flex; flex-direction: column; padding: 16px 12px 12px;
+    transition: width .16s ease;
+  }
+  body.viewer-immersive .rail {
+    display: none !important;
   }
   .brand {
     display: flex; align-items: center; gap: 10px;
@@ -84,11 +92,21 @@
   .dot.warn { background: #f59e0b; }
 
   /* Main Content Area */
-  .content { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
-  .tab-page { display: none; flex: 1; overflow-y: auto; padding: 24px 28px; }
-  .tab-page.active { display: flex; flex-direction: column; gap: 20px; }
-  .tab-page.viewer-tab { padding: 0; background: #0d121b; position: relative; overflow: hidden; }
-  .tab-page.viewer-tab:fullscreen { width: 100vw; height: 100vh; background: #070b11; }
+  .content { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+  .live-return-bar {
+    display: none; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 9px 24px; background: linear-gradient(90deg, #065f46, #047857);
+    color: #ecfdf5; font-size: 12.5px; font-weight: 600; flex-shrink: 0;
+    box-shadow: 0 4px 14px rgba(4, 120, 87, 0.22); z-index: 20;
+  }
+  body.viewer-immersive .live-return-bar { display: none !important; }
+  .tab-page { display: none; flex: 1; overflow-y: auto; padding: 22px 26px; }
+  .tab-page.active { display: flex; flex-direction: column; gap: 18px; }
+  .tab-page.viewer-tab {
+    padding: 0 !important; gap: 0 !important; width: 100%; height: 100%;
+    background: #070b12; position: relative; overflow: hidden;
+  }
+  .tab-page.viewer-tab:fullscreen { width: 100vw; height: 100vh; background: #05080f; }
 
   .page-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
   .page-head h1 { margin: 0; font-size: 20px; font-weight: 700; }
@@ -280,49 +298,38 @@
     display: grid; grid-template-columns: 1fr 1.3fr 1fr auto; gap: 10px; align-items: end;
   }
 
-  /* Fullscreen Auto-Hide Floating Bar & Reconnect Banner */
+  /* Immersive Full-Window Floating Capsule & Connection Details Popover */
   .fs-hover-tab {
     display: none; position: fixed; top: 0; left: 50%; transform: translateX(-50%);
-    z-index: 60; padding: 3px 18px 4px; border-radius: 0 0 10px 10px;
-    background: rgba(17, 24, 39, 0.78); border: 1px solid rgba(255,255,255,.16); border-top: none;
-    color: #93c5fd; font-size: 11px; font-weight: 600; cursor: pointer;
+    z-index: 82; padding: 4px 18px 5px; border-radius: 0 0 12px 12px;
+    background: rgba(13, 19, 31, 0.86); border: 1px solid rgba(148, 163, 184, 0.28); border-top: none;
+    color: #93c5fd; font-size: 11.5px; font-weight: 600; cursor: pointer;
+    backdrop-filter: blur(10px); box-shadow: 0 6px 20px rgba(0,0,0,.45);
+    transition: background .15s ease, color .15s ease;
   }
-  .tab-page.viewer-tab:fullscreen .fs-hover-tab { display: block; }
-  .tab-page.viewer-tab:fullscreen .viewer-bar {
-    position: fixed; top: 0; left: 0; right: 0; z-index: 65;
-    transform: translateY(-105%); transition: transform .2s ease;
-    box-shadow: 0 10px 30px rgba(0,0,0,.55);
-  }
-  .tab-page.viewer-tab:fullscreen .viewer-bar.fs-open,
-  .tab-page.viewer-tab:fullscreen .viewer-bar:hover,
-  .tab-page.viewer-tab:fullscreen .viewer-bar:focus-within {
-    transform: translateY(0);
-  }
-  .tab-page.viewer-tab:fullscreen .viewer-stage { padding: 0; }
-  .tab-page.viewer-tab:fullscreen .viewer-stage canvas {
-    max-height: 100vh; border-radius: 0;
-  }
+  .fs-hover-tab:hover { background: rgba(22, 119, 255, 0.85); color: #fff; }
+  .fs-hover-tab.visible { display: inline-flex; align-items: center; gap: 6px; }
   .reconn-banner {
-    position: absolute; top: 18px; left: 50%; transform: translateX(-50%); z-index: 45;
+    position: absolute; top: 58px; left: 50%; transform: translateX(-50%); z-index: 75;
     background: rgba(15, 23, 42, 0.94); border: 1px solid rgba(245, 158, 11, 0.55);
     color: #fde68a; padding: 8px 16px; border-radius: 999px; font-size: 12.5px; font-weight: 600;
     display: none; align-items: center; gap: 10px; box-shadow: 0 10px 28px rgba(0,0,0,.45);
   }
   .viewer-transfer-pill {
-    position: absolute; top: 16px; right: 18px; z-index: 46;
+    position: absolute; bottom: 18px; left: 18px; z-index: 76;
     background: rgba(15, 23, 42, 0.94); border: 1px solid rgba(56, 189, 248, 0.48);
     color: #e0f2fe; padding: 8px 14px; border-radius: 10px; font-size: 12px; font-weight: 600;
     display: none; align-items: center; gap: 10px; box-shadow: 0 10px 28px rgba(0,0,0,.48);
   }
   .viewer-drop-hint {
-    position: absolute; inset: 14px; z-index: 50; border-radius: 14px;
+    position: absolute; inset: 14px; z-index: 70; border-radius: 14px;
     border: 2px dashed #38bdf8; background: rgba(15, 23, 42, 0.72);
     color: #bae6fd; font-size: 15px; font-weight: 600; pointer-events: none;
     display: none; align-items: center; justify-content: center;
   }
   .viewer-stage.dragover .viewer-drop-hint { display: flex; }
   .viewer-chat-drawer {
-    position: absolute; bottom: 16px; right: 18px; width: 320px; z-index: 48;
+    position: absolute; bottom: 16px; right: 18px; width: 320px; max-width: calc(100vw - 32px); z-index: 78;
     background: rgba(15, 23, 42, 0.96); border: 1px solid rgba(148, 163, 184, 0.28);
     border-radius: 12px; box-shadow: 0 14px 36px rgba(0,0,0,.55);
     display: none; flex-direction: column; overflow: hidden; color: #e2e8f0;
@@ -338,51 +345,93 @@
     background: rgba(22, 119, 255, 0.28); align-self: flex-end;
   }
 
-  /* Remote Viewer Cinema Stage */
+  /* Draggable Glassmorphic Floating Capsule (CrossDesk / RustDesk / zjdesk hybrid) */
   .viewer-bar {
-    min-height: 46px; padding: 5px 12px; background: rgba(17, 24, 39, 0.95);
-    border-bottom: 1px solid rgba(255,255,255,.08);
-    display: flex; align-items: center; gap: 7px; flex-wrap: wrap; color: #e2e8f0;
+    position: fixed; top: 10px; left: 50%; transform: translateX(-50%);
+    z-index: 85; max-width: calc(100vw - 16px);
+    padding: 5px 10px; border-radius: 999px;
+    background: rgba(13, 19, 31, 0.86); backdrop-filter: blur(14px);
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    box-shadow: 0 12px 34px rgba(0, 0, 0, 0.52);
+    display: none; align-items: center; gap: 6px; color: #e2e8f0;
+  }
+  .viewer-bar.visible { display: inline-flex; }
+  .viewer-bar.collapsed { display: none !important; }
+  .viewer-capsule-scroll {
+    display: flex; align-items: center; gap: 6px; overflow-x: auto; max-width: calc(100vw - 36px);
+    scrollbar-width: none;
+  }
+  .viewer-capsule-scroll::-webkit-scrollbar { display: none; }
+  .viewer-drag-grip {
+    cursor: grab; color: #94a3b8; font-size: 13px; padding: 2px 5px;
+    border-radius: 6px; display: inline-flex; align-items: center; flex-shrink: 0;
+  }
+  .viewer-drag-grip:hover { color: #e2e8f0; background: rgba(255,255,255,.08); }
+  .viewer-drag-grip:active { cursor: grabbing; }
+  .viewer-divider {
+    width: 1px; height: 16px; background: rgba(148, 163, 184, 0.22); flex-shrink: 0; margin: 0 2px;
   }
   .viewer-bar .pill-dark {
-    padding: 3px 8px; border-radius: 999px; background: rgba(255,255,255,.08);
-    font-family: Consolas, monospace; font-size: 11px; color: #93c5fd; white-space: nowrap;
+    padding: 3px 9px; border-radius: 999px; background: rgba(255,255,255,.08);
+    font-family: Consolas, "SF Mono", monospace; font-size: 11px; color: #93c5fd; white-space: nowrap;
   }
-  .viewer-bar .dark-select {
-    height: 28px; border-radius: 7px; background: rgba(255,255,255,.08); color: #fff;
-    border: 1px solid rgba(255,255,255,.16); padding: 0 7px; font-size: 11.5px; outline: none;
+  .viewer-bar .dark-select, .viewer-more-drawer .dark-select {
+    height: 28px; border-radius: 8px; background: rgba(255,255,255,.09); color: #fff;
+    border: 1px solid rgba(255,255,255,.16); padding: 0 8px; font-size: 11.5px; outline: none;
   }
-  .viewer-bar .pill-btn {
-    height: 28px; padding: 0 9px; border-radius: 7px; font-size: 11.5px; font-weight: 600;
-    border: 1px solid rgba(255,255,255,.16); background: rgba(255,255,255,.08);
+  .viewer-bar .pill-btn, .viewer-more-drawer .pill-btn {
+    height: 28px; padding: 0 10px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+    border: 1px solid rgba(255,255,255,.15); background: rgba(255,255,255,.07);
     color: #e2e8f0; cursor: pointer; display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
+    transition: background .14s ease, border-color .14s ease;
   }
-  .viewer-bar .pill-btn:hover { background: rgba(255,255,255,.14); }
-  .viewer-bar .pill-btn.active {
-    background: rgba(16, 185, 129, 0.22); border-color: rgba(52, 211, 153, 0.55); color: #6ee7b7;
+  .viewer-more-drawer .pill-btn { border-radius: 8px; }
+  .viewer-bar .pill-btn:hover, .viewer-more-drawer .pill-btn:hover { background: rgba(255,255,255,.15); }
+  .viewer-bar .pill-btn.active, .viewer-more-drawer .pill-btn.active {
+    background: rgba(16, 185, 129, 0.24); border-color: rgba(52, 211, 153, 0.58); color: #6ee7b7;
   }
-  .viewer-bar .pill-btn.recording {
+  .viewer-bar .pill-btn.recording, .viewer-more-drawer .pill-btn.recording {
     background: rgba(239, 68, 68, 0.28); border-color: rgba(248, 113, 113, 0.68); color: #fecaca;
   }
-  .viewer-bar input {
-    height: 28px; border-radius: 7px; border: 1px solid rgba(255,255,255,.15);
-    background: rgba(255,255,255,.07); color: #fff; padding: 0 9px; font-size: 12px; width: 145px; outline: none;
+
+  /* zjdesk-style Expandable "连接详情与控制" Popover */
+  .viewer-more-drawer {
+    position: absolute; top: calc(100% + 8px); left: 50%; transform: translateX(-50%);
+    width: 490px; max-width: calc(100vw - 20px); z-index: 86;
+    background: rgba(13, 19, 31, 0.95); backdrop-filter: blur(16px);
+    border: 1px solid rgba(148, 163, 184, 0.26); border-radius: 14px;
+    padding: 14px 16px; box-shadow: 0 18px 44px rgba(0, 0, 0, 0.62);
+    display: none; flex-direction: column; gap: 11px; color: #e2e8f0;
   }
+  .viewer-more-drawer.open { display: flex; }
+  .drawer-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  }
+  .drawer-label {
+    font-size: 11.5px; color: #94a3b8; font-weight: 600; min-width: 68px;
+  }
+  .drawer-controls {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap; flex: 1; justify-content: flex-end;
+  }
+  .viewer-more-drawer input {
+    height: 29px; border-radius: 8px; border: 1px solid rgba(255,255,255,.16);
+    background: rgba(255,255,255,.08); color: #fff; padding: 0 10px; font-size: 12px; flex: 1; min-width: 150px; outline: none;
+  }
+
+  /* 100% Edge-to-Edge Remote Stage */
   .viewer-stage {
-    flex: 1; display: flex; align-items: center; justify-content: center; padding: 12px; overflow: auto; position: relative;
+    flex: 1; width: 100%; height: 100%; display: flex; align-items: center; justify-content: center;
+    padding: 0; overflow: auto; position: relative; background: #070b12;
   }
   .canvas-wrap {
-    position: relative; display: inline-flex; max-width: 100%; max-height: 100%;
-  }
-  .canvas-wrap.scale-1to1 {
-    max-width: none; max-height: none;
+    position: relative; display: inline-flex; flex-shrink: 0;
   }
   .viewer-stage canvas {
-    max-width: 100%; max-height: calc(100vh - 76px); background: #000; border-radius: 8px;
-    box-shadow: 0 16px 48px rgba(0,0,0,.55); cursor: default; display: block;
+    background: #000; border-radius: 0; cursor: default; display: block;
+    touch-action: none;
   }
-  .canvas-wrap.scale-1to1 canvas {
-    max-width: none; max-height: none;
+  .mobile-kb-input {
+    position: fixed; left: -9999px; top: 0; width: 1px; height: 1px; opacity: 0; pointer-events: none;
   }
   .remote-cursor-dot {
     position: absolute; width: 14px; height: 14px; border-radius: 50%;
@@ -391,7 +440,7 @@
     transition: opacity .25s ease; box-shadow: 0 0 8px rgba(56, 189, 248, 0.55);
   }
   .empty-stage {
-    text-align: center; color: #94a3b8; display: flex; flex-direction: column; align-items: center; gap: 12px;
+    text-align: center; color: #94a3b8; display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 24px;
   }
 
   /* File & Ops Layouts */
@@ -446,6 +495,26 @@
   .toast.ok { background: #059669; }
   .toast.err { background: #dc2626; }
   @keyframes fadeIn { from { opacity:0; transform: translateY(-6px); } to { opacity:1; transform: translateY(0); } }
+
+  /* Responsive Mobile / Tablet Layout */
+  @media (max-width: 768px) {
+    body { flex-direction: column; }
+    .rail {
+      width: 100%; order: 2; flex-direction: row; align-items: center;
+      padding: 6px 8px; border-right: none; border-top: 1px solid var(--border);
+    }
+    .brand, .rail-footer { display: none; }
+    .nav { flex-direction: row; justify-content: space-around; gap: 2px; width: 100%; }
+    .nav-item {
+      flex: 1; flex-direction: column; justify-content: center; align-items: center;
+      gap: 3px; padding: 6px 4px; font-size: 11px; text-align: center;
+    }
+    .nav-dot { position: absolute; top: 4px; right: 14px; margin-left: 0; }
+    .nav-item { position: relative; }
+    .tab-page { padding: 14px; }
+    .device-grid, .connect-bar, .two-col, .tunnel-form { grid-template-columns: 1fr; }
+    .live-return-bar { padding: 8px 14px; font-size: 12px; }
+  }
 </style>
 </head>
 <body>
@@ -498,6 +567,11 @@
 </nav>
 
 <main class="content">
+  <div id="liveViewerReturnBar" class="live-return-bar">
+    <span>🟢 远控会话正在后台实时运行（全窗口沉浸模式随时可切回）</span>
+    <button id="btnReturnViewer" type="button" class="btn xs" style="background:#fff;color:#065f46;box-shadow:none;font-weight:700">返回全窗口画面 ➔</button>
+  </div>
+
   <!-- TAB 1: HOME -->
   <section id="tab-home" class="tab-page active">
     <div class="page-head">
@@ -639,59 +713,97 @@
 
   <!-- TAB 2: REMOTE VIEWER -->
   <section id="tab-viewer" class="tab-page viewer-tab">
-    <div id="fsHoverTab" class="fs-hover-tab">⌄ 移至此处展开控制栏</div>
+    <div id="fsHoverTab" class="fs-hover-tab" title="点击展开悬浮远控工具栏">🔒 展开远控工具栏 ▾</div>
+
     <div id="viewerBar" class="viewer-bar">
-      <span id="e2eeBadge" class="pill-dark" style="display:none;color:#6ee7b7;background:rgba(16,185,129,.18)">🔒 E2EE</span>
-      <span id="viewOnlyBadge" class="pill-dark" style="display:none;color:#fde68a;background:rgba(245,158,11,.22)">👁 只读观看</span>
-      <span id="routeBadge" class="pill-dark" style="display:none;color:#86efac"></span>
-      <span id="hud" class="pill-dark">未连接</span>
+      <div class="viewer-capsule-scroll">
+        <span id="viewerDragGrip" class="viewer-drag-grip" title="按住任意拖动工具栏位置（双击恢复顶部居中）">⠿</span>
+        <span id="e2eeBadge" class="pill-dark" style="display:none;color:#6ee7b7;background:rgba(16,185,129,.2)">🔒 E2EE</span>
+        <span id="viewOnlyBadge" class="pill-dark" style="display:none;color:#fde68a;background:rgba(245,158,11,.22)">👁 只读</span>
+        <span id="hud" class="pill-dark">未连接</span>
 
-      <select id="viewerMonitor" class="dark-select" title="切换远端物理显示器" style="display:none"></select>
+        <select id="viewerMonitor" class="dark-select" title="切换远端物理显示器" style="display:none"></select>
 
-      <select id="viewerQuality" class="dark-select" title="画质与自适应码率控制">
-        <option value="auto" selected style="color:#000">智能自适应 (推荐)</option>
-        <option value="960:60" style="color:#000">流畅 (960p)</option>
-        <option value="1280:68" style="color:#000">均衡 (1280p)</option>
-        <option value="1920:78" style="color:#000">高清 (1920p)</option>
-        <option value="0:82" style="color:#000">原画 (无缩放)</option>
-      </select>
+        <span class="viewer-divider"></span>
 
-      <select id="viewerFps" class="dark-select" title="动态调整远端抓屏目标帧率 (15 / 30 / 60 FPS)">
-        <option value="15" style="color:#000">15 FPS (省流)</option>
-        <option value="30" selected style="color:#000">30 FPS (标准)</option>
-        <option value="60" style="color:#000">60 FPS (高刷)</option>
-      </select>
+        <button id="btnViewerMenu" type="button" class="pill-btn" title="展开画质、帧率、声音、隐私屏与组合键控制面板">⚙ 连接详情 ▾</button>
+        <button id="btnQuickUpload" type="button" class="pill-btn" title="免退全屏一键选择文件加密上传至远端共享目录">📁 传文件</button>
+        <button id="btnTakeShot" type="button" class="pill-btn" title="抓取远端原画无损 PNG 截图保存至本机并复制到剪贴板">📷 截屏</button>
+        <button id="btnChatToggle" type="button" class="pill-btn" title="打开端到端加密双端实时聊天浮窗">💬 聊天</button>
+        <button id="btnMobileKb" type="button" class="pill-btn" title="唤起手机/平板软键盘向远端输入文字与按键">⌨ 键盘</button>
+        <button id="btnFullscreen" type="button" class="pill-btn" title="系统级无边框全屏 (Esc 退出)">⛶ 全屏</button>
+        <button id="btnExitImmersive" type="button" class="pill-btn" title="保持远控不断开，临时返回工作台管理文件或端口隧道">⇤ 工作台</button>
+        <button id="btnDisconnect" type="button" class="btn xs danger" style="border-radius:999px;padding:0 12px">断开</button>
+        <button id="btnCollapseCapsule" type="button" class="pill-btn" style="padding:0 7px" title="收起顶部悬浮胶囊栏，获得 100% 无遮挡视野">▴</button>
+      </div>
 
-      <button id="btnStatsHud" type="button" class="pill-btn" title="展开/收起实时链路性能统计面板">📊 统计</button>
-      <button id="btnScaleMode" class="pill-btn" title="切换画面自适应窗口或 1:1 原始像素">🔍 自适应</button>
-      <button id="btnAudioToggle" type="button" class="pill-btn" title="实时收听远端桌面系统声音 (IMA-ADPCM 低延迟加密回传)">🔇 声音: 关</button>
-      <button id="btnPrivacyToggle" type="button" class="pill-btn" title="开启远端物理显示器防窥隐私屏遮罩（断开远控自动恢复显示）">🕶 隐私屏: 关</button>
-      <button id="btnAutoLock" type="button" class="pill-btn" title="点击断开连接时自动锁定远端操作系统屏幕">🔒 断开锁屏: 关</button>
-      <button id="btnTakeShot" type="button" class="pill-btn" title="抓取远端原画无损 PNG 截图保存至本机并复制到剪贴板">📷 截屏</button>
-      <button id="btnRecordSession" type="button" class="pill-btn" title="将当前远控画面与系统声音实时录制成 WebM 视频保存至本机">⏺ 录制</button>
-      <button id="btnChatToggle" type="button" class="pill-btn" title="打开端到端加密双端实时聊天浮窗">💬 聊天</button>
-      <button id="btnKeyMap" class="pill-btn" title="跨系统自动将 Ctrl+C/V/A/Z/S 映射为 macOS Command 键并自动同步系统剪贴板">⌘ Ctrl↔Cmd: 关</button>
-      <button id="btnScrollDir" class="pill-btn" title="切换滚轮/触控板滚动方向（适配 Windows ↔ macOS 自然滚动习惯）">⇅ 滚轮正向</button>
+      <div id="viewerMoreDrawer" class="viewer-more-drawer">
+        <div style="display:flex;justify-content:space-between;align-items:center;padding-bottom:6px;border-bottom:1px solid rgba(255,255,255,.1)">
+          <span style="font-size:12.5px;font-weight:700;color:#f8fafc">⚙ 连接详情与远控调优</span>
+          <span id="routeBadge" class="pill-dark" style="display:none;color:#86efac"></span>
+        </div>
 
-      <select id="comboSelect" class="dark-select" title="发送会被本机系统拦截的远程系统快捷键">
-        <option value="" style="color:#000">⚡ 组合键...</option>
-        <option value="show_desktop" style="color:#000">显示桌面 (Win+D / F11)</option>
-        <option value="app_switch" style="color:#000">切换窗口 (Alt+Tab / ⌘+Tab)</option>
-        <option value="task_mgr" style="color:#000">任务管理器 (Ctrl+Shift+Esc)</option>
-        <option value="ctrl_alt_del" style="color:#000">安全菜单 (Ctrl+Alt+Del)</option>
-        <option value="mission_control" style="color:#000">调度中心 (macOS F3)</option>
-        <option value="lock_screen" style="color:#000">锁定远端屏幕 (Win+L / ⌃⌘Q)</option>
-      </select>
+        <div class="drawer-row">
+          <span class="drawer-label">画质与帧率</span>
+          <div class="drawer-controls">
+            <select id="viewerQuality" class="dark-select" title="画质与自适应码率控制">
+              <option value="auto" selected style="color:#000">智能自适应 (推荐)</option>
+              <option value="960:60" style="color:#000">流畅 (960p)</option>
+              <option value="1280:68" style="color:#000">均衡 (1280p)</option>
+              <option value="1920:78" style="color:#000">高清 (1920p)</option>
+              <option value="0:82" style="color:#000">原画 (无缩放)</option>
+            </select>
+            <select id="viewerFps" class="dark-select" title="动态调整远端抓屏目标帧率 (15 / 30 / 60 FPS)">
+              <option value="15" style="color:#000">15 FPS (省流)</option>
+              <option value="30" selected style="color:#000">30 FPS (标准)</option>
+              <option value="60" style="color:#000">60 FPS (高刷)</option>
+            </select>
+            <button id="btnScaleMode" type="button" class="pill-btn" title="切换画面等比铺满窗口或 1:1 原始像素">🔍 铺满窗口</button>
+            <button id="btnStatsHud" type="button" class="pill-btn" title="在画面左上角显示实时链路延迟与帧率统计">📊 性能统计</button>
+          </div>
+        </div>
 
-      <button id="btnQuickClipSync" class="pill-btn" title="读取远端系统剪贴板并写入本机剪贴板">📋 同步剪贴板</button>
-      <input id="typeInput" placeholder="输入文本回车发送..." />
-      <button id="btnSendText" class="btn sm">发送</button>
-      <button id="btnFullscreen" class="pill-btn" title="沉浸全屏远控 (Esc 退出)">⛶ 全屏</button>
-      <button id="btnDisconnect" class="btn sm danger" style="margin-left:auto">断开</button>
+        <div class="drawer-row">
+          <span class="drawer-label">声音与安全</span>
+          <div class="drawer-controls">
+            <button id="btnAudioToggle" type="button" class="pill-btn" title="实时收听远端桌面系统声音 (IMA-ADPCM 低延迟加密回传)">🔇 声音: 关</button>
+            <button id="btnPrivacyToggle" type="button" class="pill-btn" title="开启远端物理显示器防窥隐私屏遮罩（断开远控自动恢复显示）">🕶 隐私屏: 关</button>
+            <button id="btnAutoLock" type="button" class="pill-btn" title="点击断开连接时自动锁定远端操作系统屏幕">🔒 断开锁屏: 关</button>
+            <button id="btnRecordSession" type="button" class="pill-btn" title="将当前远控画面与系统声音实时录制成 WebM 视频保存至本机">⏺ 录制</button>
+          </div>
+        </div>
+
+        <div class="drawer-row">
+          <span class="drawer-label">键鼠与剪贴板</span>
+          <div class="drawer-controls">
+            <button id="btnKeyMap" type="button" class="pill-btn" title="跨系统自动将 Ctrl+C/V/A/Z/S 映射为 macOS Command 键并自动同步系统剪贴板">⌘ Ctrl↔Cmd: 关</button>
+            <button id="btnScrollDir" type="button" class="pill-btn" title="切换滚轮/触控板滚动方向（适配 Windows ↔ macOS 自然滚动习惯）">⇅ 滚轮正向</button>
+            <select id="comboSelect" class="dark-select" title="发送会被本机系统拦截的远程系统快捷键">
+              <option value="" style="color:#000">⚡ 系统组合键...</option>
+              <option value="show_desktop" style="color:#000">显示桌面 (Win+D / F11)</option>
+              <option value="app_switch" style="color:#000">切换窗口 (Alt+Tab / ⌘+Tab)</option>
+              <option value="task_mgr" style="color:#000">任务管理器 (Ctrl+Shift+Esc)</option>
+              <option value="ctrl_alt_del" style="color:#000">安全菜单 (Ctrl+Alt+Del)</option>
+              <option value="mission_control" style="color:#000">调度中心 (macOS F3)</option>
+              <option value="lock_screen" style="color:#000">锁定远端屏幕 (Win+L / ⌃⌘Q)</option>
+            </select>
+            <button id="btnQuickClipSync" type="button" class="pill-btn" title="读取远端系统剪贴板并写入本机剪贴板">📋 同步剪贴板</button>
+          </div>
+        </div>
+
+        <div class="drawer-row">
+          <span class="drawer-label">文本直发</span>
+          <div class="drawer-controls">
+            <input id="typeInput" placeholder="输入中英文长文本一键注入远端光标处..." />
+            <button id="btnSendText" type="button" class="btn xs">发送文本</button>
+          </div>
+        </div>
+      </div>
     </div>
 
     <div class="viewer-stage" id="viewerStage">
-      <div id="statsHudPanel" class="stats-hud-panel">
+      <input id="mobileKbInput" class="mobile-kb-input" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" />
+      <div id="statsHudPanel" class="stats-hud-panel" style="top:54px">
         <div style="font-weight:700;color:#93c5fd;margin-bottom:2px;font-size:11.5px">📊 实时链路与编解码统计</div>
         <div class="stats-hud-row"><span class="stats-hud-label">传输通道</span><span class="stats-hud-val" id="statRoute">—</span></div>
         <div class="stats-hud-row"><span class="stats-hud-label">画幅缩放</span><span class="stats-hud-val" id="statRes">—</span></div>

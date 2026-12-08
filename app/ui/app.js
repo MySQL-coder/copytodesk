@@ -171,7 +171,7 @@ window.addEventListener('DOMContentLoaded', () => {
   let lockOnDisconnect = false;
   let sessionViewOnly = false;
   let unreadViewerChats = 0;
-  let currentAppVersion = '1.4.0';
+  let currentAppVersion = '1.5.0';
   let latestReleaseUrl = 'https://github.com/MySQL-coder/copytodesk/releases';
   let audioCtx = null;
   let audioRecordDest = null;
@@ -192,6 +192,8 @@ window.addEventListener('DOMContentLoaded', () => {
   let uploadCancelRequested = false;
   let viewerPillHideTimer = null;
   let autoTier = '1280:68';
+  let abrPendingTier = '';
+  let abrPendingCount = 0;
   let webLoopToken = 0;
   let origW = 1280;
   let origH = 720;
@@ -200,6 +202,10 @@ window.addEventListener('DOMContentLoaded', () => {
   let lastMoveSent = 0;
   let cursorHideTimer = null;
   let statsHudOpen = false;
+  let activeTab = 'home';
+  let capsuleCollapsed = false;
+  let viewerMenuOpen = false;
+  let capsuleCustomPos = null;
   let currentRouteDesc = '未连接';
   let activeConsentReq = null;
   const consentQueue = [];
@@ -214,6 +220,7 @@ window.addEventListener('DOMContentLoaded', () => {
   let curKbps = 0;
   let lastEncodeMs = 0;
   let lastRttMs = 0;
+  let ewmaRttMs = 0;
   let losslessState = false;
 
   const heldRemoteVks = new Set();
@@ -605,23 +612,41 @@ window.addEventListener('DOMContentLoaded', () => {
     }
   }, 8000);
 
-  // Auto Adaptive Bitrate Controller (runs every 4s when viewerQuality == 'auto')
+  // Auto Adaptive Bitrate Controller (EWMA RTT + 2-tick hysteresis to prevent ping-pong)
   setInterval(() => {
     if (!connected || !isTauri || !invoke) return;
-    if ($('viewerQuality').value !== 'auto' || lastRttMs <= 0) return;
+    const rttRef = ewmaRttMs > 0 ? ewmaRttMs : lastRttMs;
+    if ($('viewerQuality').value !== 'auto' || rttRef <= 0) {
+      abrPendingTier = '';
+      abrPendingCount = 0;
+      return;
+    }
     let nextTier = autoTier;
-    if (lastRttMs < 24) {
+    if (rttRef < 24) {
       nextTier = '1920:78';
-    } else if (lastRttMs > 95) {
+    } else if (rttRef > 98) {
       nextTier = '960:56';
-    } else if (lastRttMs > 32 && lastRttMs <= 85) {
+    } else if (rttRef > 34 && rttRef <= 84) {
       nextTier = '1280:68';
     }
-    if (nextTier !== autoTier) {
+    if (nextTier === autoTier) {
+      abrPendingTier = '';
+      abrPendingCount = 0;
+      return;
+    }
+    if (abrPendingTier === nextTier) {
+      abrPendingCount++;
+    } else {
+      abrPendingTier = nextTier;
+      abrPendingCount = 1;
+    }
+    if (abrPendingCount >= 2) {
       autoTier = nextTier;
+      abrPendingTier = '';
+      abrPendingCount = 0;
       const [mw, q] = nextTier.split(':').map(Number);
       invoke('remote_set_stream_quality', { maxWidth: mw, quality: q, fps: currentTargetFps() }).catch(() => {});
-      log(`智能码率自适应调整: RTT=${lastRttMs.toFixed(1)}ms -> ${mw}p Q=${q}`);
+      log(`智能码率平滑调整: EWMA_RTT=${rttRef.toFixed(1)}ms -> ${mw}p Q=${q}`);
     }
   }, 4000);
 
@@ -768,9 +793,91 @@ window.addEventListener('DOMContentLoaded', () => {
     $('relayAddrPreview').textContent = $('hostRelay').value.trim() || '38.34.13.214:19901';
   }
 
+  // ---- 100% Full-Window Aspect-Preserving Viewport Scaling (zjdesk videoFullBox style) ----
+  function fitCanvasToViewport() {
+    const stage = $('viewerStage');
+    if (!stage || !cvs) return;
+    const cw = Math.max(1, cvs.width || streamW || 1280);
+    const ch = Math.max(1, cvs.height || streamH || 720);
+    const sw = Math.max(1, stage.clientWidth);
+    const sh = Math.max(1, stage.clientHeight);
+    if (scaleOneToOne) {
+      cvs.style.width = `${cw}px`;
+      cvs.style.height = `${ch}px`;
+      stage.style.alignItems = ch > sh ? 'flex-start' : 'center';
+      stage.style.justifyContent = cw > sw ? 'flex-start' : 'center';
+      return;
+    }
+    stage.style.alignItems = 'center';
+    stage.style.justifyContent = 'center';
+    const scale = Math.min(sw / cw, sh / ch);
+    cvs.style.width = `${Math.max(1, Math.floor(cw * scale))}px`;
+    cvs.style.height = `${Math.max(1, Math.floor(ch * scale))}px`;
+  }
+
+  function updateMoreDrawerAnchor() {
+    const bar = $('viewerBar');
+    const drawer = $('viewerMoreDrawer');
+    if (!bar || !drawer) return;
+    const rect = bar.getBoundingClientRect();
+    if (rect.top > window.innerHeight * 0.52) {
+      drawer.style.top = 'auto';
+      drawer.style.bottom = 'calc(100% + 8px)';
+    } else {
+      drawer.style.bottom = 'auto';
+      drawer.style.top = 'calc(100% + 8px)';
+    }
+  }
+
+  function setViewerMenuOpen(open) {
+    viewerMenuOpen = Boolean(open);
+    if (viewerMenuOpen) updateMoreDrawerAnchor();
+    $('viewerMoreDrawer').classList.toggle('open', viewerMenuOpen);
+    $('btnViewerMenu').classList.toggle('active', viewerMenuOpen);
+  }
+
+  function syncImmersiveMode() {
+    const inViewer = activeTab === 'viewer' && connected;
+    document.body.classList.toggle('viewer-immersive', inViewer);
+    $('viewerBar').classList.toggle('visible', inViewer);
+    $('viewerBar').classList.toggle('collapsed', inViewer && capsuleCollapsed);
+    $('fsHoverTab').classList.toggle('visible', inViewer && capsuleCollapsed);
+    $('liveViewerReturnBar').style.display = (connected && activeTab !== 'viewer') ? 'flex' : 'none';
+    if (!inViewer || capsuleCollapsed) {
+      setViewerMenuOpen(false);
+    }
+    if (inViewer) {
+      requestAnimationFrame(fitCanvasToViewport);
+    }
+  }
+
+  if (typeof ResizeObserver === 'function' && $('viewerStage')) {
+    const ro = new ResizeObserver(() => {
+      if (connected && activeTab === 'viewer') fitCanvasToViewport();
+    });
+    ro.observe($('viewerStage'));
+  }
+  window.addEventListener('resize', () => {
+    if (capsuleCustomPos) {
+      const bar = $('viewerBar');
+      const bw = Math.max(180, bar.offsetWidth || 320);
+      const bh = Math.max(36, bar.offsetHeight || 40);
+      capsuleCustomPos.left = Math.max(6, Math.min(window.innerWidth - bw - 6, capsuleCustomPos.left));
+      capsuleCustomPos.top = Math.max(6, Math.min(window.innerHeight - bh - 6, capsuleCustomPos.top));
+      bar.style.left = `${capsuleCustomPos.left}px`;
+      bar.style.top = `${capsuleCustomPos.top}px`;
+    }
+    if (connected && activeTab === 'viewer') fitCanvasToViewport();
+  });
+
   function switchTab(name) {
+    activeTab = name;
     document.querySelectorAll('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
     document.querySelectorAll('.tab-page').forEach((p) => p.classList.toggle('active', p.id === 'tab-' + name));
+    syncImmersiveMode();
+    if (name === 'viewer' && connected) {
+      setTimeout(() => cvs.focus(), 20);
+    }
     if (name === 'files' && connected) {
       refreshRemoteDir().catch(() => {});
     }
@@ -783,6 +890,13 @@ window.addEventListener('DOMContentLoaded', () => {
     b.addEventListener('click', () => switchTab(b.dataset.tab));
   });
   if ($('btnBackHome')) $('btnBackHome').addEventListener('click', () => switchTab('home'));
+  $('btnReturnViewer').addEventListener('click', () => switchTab('viewer'));
+  $('btnExitImmersive').addEventListener('click', () => {
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+    }
+    switchTab('home');
+  });
   if ($('btnClearLog')) $('btnClearLog').addEventListener('click', () => { $('eventLog').textContent = ''; });
 
   document.querySelectorAll('.mode-btn').forEach((b) => {
@@ -1300,6 +1414,7 @@ window.addEventListener('DOMContentLoaded', () => {
         streamW = ack.width;
         streamH = ack.height;
         populateMonitorSelect(ack.monitors, ack.activeMonitor);
+        fitCanvasToViewport();
         toast(`已切换至屏幕 ${ack.activeMonitor + 1} (${ack.width}×${ack.height})`, 'ok');
         log(`远端显示器已切换: index=${ack.activeMonitor} (${ack.width}x${ack.height})`);
       }
@@ -1384,6 +1499,7 @@ window.addEventListener('DOMContentLoaded', () => {
         }
         cvs.width = screenW;
         cvs.height = screenH;
+        fitCanvasToViewport();
         if (hadPixels) {
           ctx.drawImage(snapCanvas, 0, 0, screenW, screenH);
         }
@@ -1759,6 +1875,8 @@ window.addEventListener('DOMContentLoaded', () => {
     $('btnConnect').textContent = '密钥协商 / 等待确认...';
     try {
       autoTier = '1280:68';
+      abrPendingTier = '';
+      abrPendingCount = 0;
       const { maxWidth, quality } = currentQuality();
       const useRelay = connMode === 'relay';
       const targetStr = useRelay
@@ -1809,6 +1927,8 @@ window.addEventListener('DOMContentLoaded', () => {
         toast('已建立 Web 远程连接', 'ok');
       }
       connected = true;
+      capsuleCollapsed = false;
+      setViewerMenuOpen(false);
       secFrames = 0;
       secRenderedFrames = 0;
       secBytes = 0;
@@ -1817,6 +1937,7 @@ window.addEventListener('DOMContentLoaded', () => {
       curKbps = 0;
       lastEncodeMs = 0;
       lastRttMs = 0;
+      ewmaRttMs = 0;
       losslessState = false;
       updateStatsHudPanel();
       $('hud').textContent = '等待首帧推流...';
@@ -1824,6 +1945,7 @@ window.addEventListener('DOMContentLoaded', () => {
       $('emptyStage').style.display = 'none';
       $('canvasWrap').style.display = 'inline-flex';
       switchTab('viewer');
+      fitCanvasToViewport();
       cvs.focus();
       if (!isTauri) {
         const myToken = ++webLoopToken;
@@ -1867,6 +1989,11 @@ window.addEventListener('DOMContentLoaded', () => {
     }
     webLoopToken++;
     connected = false;
+    ewmaRttMs = 0;
+    abrPendingTier = '';
+    abrPendingCount = 0;
+    capsuleCollapsed = false;
+    setViewerMenuOpen(false);
     currentRouteDesc = '未连接';
     updateTunnelSupportUi();
     updateStatsHudPanel();
@@ -2106,12 +2233,99 @@ window.addEventListener('DOMContentLoaded', () => {
     cvs.focus();
   });
 
-  // ---- Scale Mode & Fullscreen & System Combo Shortcuts ----
+  // ---- Floating Capsule Drag, Collapse, Quick Actions & Scale Mode ----
+  $('btnViewerMenu').addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    setViewerMenuOpen(!viewerMenuOpen);
+  });
+  document.addEventListener('pointerdown', (ev) => {
+    if (viewerMenuOpen && !$('viewerBar').contains(ev.target)) {
+      setViewerMenuOpen(false);
+    }
+  });
+
+  $('btnQuickUpload').addEventListener('click', () => {
+    if (!connected) {
+      toast('请先连接远端设备后再上传文件', 'err');
+      return;
+    }
+    $('filePicker').click();
+  });
+
+  $('btnCollapseCapsule').addEventListener('click', () => {
+    capsuleCollapsed = true;
+    syncImmersiveMode();
+    cvs.focus();
+  });
+
+  $('fsHoverTab').addEventListener('click', () => {
+    capsuleCollapsed = false;
+    syncImmersiveMode();
+  });
+  $('fsHoverTab').addEventListener('mouseenter', () => {
+    if (document.fullscreenElement && capsuleCollapsed) {
+      capsuleCollapsed = false;
+      syncImmersiveMode();
+    }
+  });
+
+  function resetCapsulePosition() {
+    capsuleCustomPos = null;
+    const bar = $('viewerBar');
+    bar.style.top = '10px';
+    bar.style.left = '50%';
+    bar.style.transform = 'translateX(-50%)';
+    updateMoreDrawerAnchor();
+  }
+
+  let dragState = null;
+  $('viewerDragGrip').addEventListener('pointerdown', (ev) => {
+    ev.preventDefault();
+    const bar = $('viewerBar');
+    const rect = bar.getBoundingClientRect();
+    bar.style.transform = 'none';
+    bar.style.left = `${rect.left}px`;
+    bar.style.top = `${rect.top}px`;
+    capsuleCustomPos = { left: rect.left, top: rect.top };
+    dragState = {
+      pointerId: ev.pointerId,
+      offsetX: ev.clientX - rect.left,
+      offsetY: ev.clientY - rect.top,
+      width: rect.width,
+      height: rect.height,
+    };
+    try {
+      $('viewerDragGrip').setPointerCapture(ev.pointerId);
+    } catch {
+      // ignore pointer capture failure
+    }
+  });
+  $('viewerDragGrip').addEventListener('pointermove', (ev) => {
+    if (!dragState || ev.pointerId !== dragState.pointerId) return;
+    const bar = $('viewerBar');
+    const nextLeft = Math.max(6, Math.min(window.innerWidth - dragState.width - 6, ev.clientX - dragState.offsetX));
+    const nextTop = Math.max(6, Math.min(window.innerHeight - dragState.height - 6, ev.clientY - dragState.offsetY));
+    capsuleCustomPos = { left: nextLeft, top: nextTop };
+    bar.style.left = `${nextLeft}px`;
+    bar.style.top = `${nextTop}px`;
+    if (viewerMenuOpen) updateMoreDrawerAnchor();
+  });
+  $('viewerDragGrip').addEventListener('pointerup', (ev) => {
+    if (dragState && ev.pointerId === dragState.pointerId) {
+      dragState = null;
+    }
+  });
+  $('viewerDragGrip').addEventListener('dblclick', () => {
+    resetCapsulePosition();
+    toast('悬浮工具栏已恢复顶部居中');
+  });
+
   $('btnScaleMode').addEventListener('click', () => {
     scaleOneToOne = !scaleOneToOne;
     $('canvasWrap').classList.toggle('scale-1to1', scaleOneToOne);
     $('btnScaleMode').classList.toggle('active', scaleOneToOne);
-    $('btnScaleMode').textContent = scaleOneToOne ? '🔍 1:1 原寸' : '🔍 自适应';
+    $('btnScaleMode').textContent = scaleOneToOne ? '🔍 1:1 原寸' : '🔍 铺满窗口';
+    fitCanvasToViewport();
     cvs.focus();
   });
 
@@ -2126,6 +2340,7 @@ window.addEventListener('DOMContentLoaded', () => {
     } catch {
       // ignore if unsupported
     }
+    setTimeout(fitCanvasToViewport, 40);
     cvs.focus();
   });
 
@@ -2133,19 +2348,7 @@ window.addEventListener('DOMContentLoaded', () => {
     const isFs = Boolean(document.fullscreenElement);
     $('btnFullscreen').classList.toggle('active', isFs);
     $('btnFullscreen').textContent = isFs ? '⛶ 退出全屏' : '⛶ 全屏';
-    $('viewerBar').classList.remove('fs-open');
-  });
-
-  $('fsHoverTab').addEventListener('mouseenter', () => {
-    $('viewerBar').classList.add('fs-open');
-  });
-  $('tab-viewer').addEventListener('mousemove', (ev) => {
-    if (!document.fullscreenElement) return;
-    if (ev.clientY <= 8) {
-      $('viewerBar').classList.add('fs-open');
-    } else if (ev.clientY > 64 && !$('viewerBar').matches(':hover') && !$('viewerBar').matches(':focus-within')) {
-      $('viewerBar').classList.remove('fs-open');
-    }
+    setTimeout(fitCanvasToViewport, 40);
   });
 
   $('btnScrollDir').addEventListener('click', () => {
@@ -2227,6 +2430,7 @@ window.addEventListener('DOMContentLoaded', () => {
 
   cvs.addEventListener('mousedown', (ev) => {
     ev.preventDefault();
+    if (viewerMenuOpen) setViewerMenuOpen(false);
     cvs.focus();
     const { nx, ny } = mapNormXY(ev);
     sendMouseNorm(1, mapBtn(ev.button), nx, ny, 0);
@@ -2260,6 +2464,163 @@ window.addEventListener('DOMContentLoaded', () => {
     delta = Math.max(-600, Math.min(600, delta));
     sendMouseNorm(3, 0, nx, ny, delta);
   }, { passive: false });
+
+  // ---- Mobile / Tablet Multi-Touch Gesture Engine & Soft Keyboard ----
+  let touchState = null;
+
+  function clearTouchLongPress() {
+    if (touchState && touchState.longTimer) {
+      clearTimeout(touchState.longTimer);
+      touchState.longTimer = null;
+    }
+  }
+
+  cvs.addEventListener('touchstart', (ev) => {
+    if (!connected || !isTauri) return;
+    ev.preventDefault();
+    if (viewerMenuOpen) setViewerMenuOpen(false);
+
+    if (ev.touches.length === 1) {
+      clearTouchLongPress();
+      const t = ev.touches[0];
+      const { nx, ny } = mapNormXY(t);
+      sendMouseNorm(0, 0, nx, ny, 0);
+      const st = {
+        mode: 'single',
+        startX: t.clientX,
+        startY: t.clientY,
+        startNx: nx,
+        startNy: ny,
+        lastNx: nx,
+        lastNy: ny,
+        dragging: false,
+        longFired: false,
+        longTimer: null,
+      };
+      st.longTimer = setTimeout(() => {
+        if (touchState !== st || st.dragging || st.mode !== 'single') return;
+        st.longFired = true;
+        sendMouseNorm(1, 2, st.startNx, st.startNy, 0);
+        sendMouseNorm(2, 2, st.startNx, st.startNy, 0);
+      }, 480);
+      touchState = st;
+    } else if (ev.touches.length >= 2) {
+      if (touchState && touchState.dragging) {
+        sendMouseNorm(2, 1, touchState.lastNx, touchState.lastNy, 0);
+      }
+      clearTouchLongPress();
+      const t0 = ev.touches[0];
+      const t1 = ev.touches[1];
+      const midX = (t0.clientX + t1.clientX) * 0.5;
+      const midY = (t0.clientY + t1.clientY) * 0.5;
+      const { nx, ny } = mapNormXY({ clientX: midX, clientY: midY });
+      touchState = {
+        mode: 'scroll',
+        lastMidY: midY,
+        nx,
+        ny,
+      };
+    }
+  }, { passive: false });
+
+  cvs.addEventListener('touchmove', (ev) => {
+    if (!connected || !isTauri || !touchState) return;
+    ev.preventDefault();
+    if (touchState.mode === 'single' && ev.touches.length === 1) {
+      const t = ev.touches[0];
+      const dx = t.clientX - touchState.startX;
+      const dy = t.clientY - touchState.startY;
+      const { nx, ny } = mapNormXY(t);
+      touchState.lastNx = nx;
+      touchState.lastNy = ny;
+      if (!touchState.dragging && !touchState.longFired && (dx * dx + dy * dy) > 64) {
+        clearTouchLongPress();
+        touchState.dragging = true;
+        sendMouseNorm(1, 1, touchState.startNx, touchState.startNy, 0);
+      }
+      if (touchState.dragging) {
+        const now = performance.now();
+        if (now - lastMoveSent >= 20) {
+          lastMoveSent = now;
+          sendMouseNorm(0, 0, nx, ny, 0);
+        }
+      }
+    } else if (touchState.mode === 'scroll' && ev.touches.length >= 2) {
+      const t0 = ev.touches[0];
+      const t1 = ev.touches[1];
+      const midY = (t0.clientY + t1.clientY) * 0.5;
+      const dy = midY - touchState.lastMidY;
+      if (Math.abs(dy) >= 4) {
+        touchState.lastMidY = midY;
+        const rawDelta = Math.round((invertScroll ? -dy : dy) * 3.2);
+        const delta = Math.max(-480, Math.min(480, rawDelta));
+        if (delta !== 0) {
+          sendMouseNorm(3, 0, touchState.nx, touchState.ny, delta);
+        }
+      }
+    }
+  }, { passive: false });
+
+  function finishTouchGesture(ev) {
+    if (!touchState) return;
+    ev.preventDefault();
+    const st = touchState;
+    clearTouchLongPress();
+    if (ev.touches.length === 0) {
+      touchState = null;
+      if (st.mode === 'single') {
+        if (st.dragging) {
+          sendMouseNorm(2, 1, st.lastNx, st.lastNy, 0);
+        } else if (!st.longFired) {
+          sendMouseNorm(1, 1, st.lastNx, st.lastNy, 0);
+          sendMouseNorm(2, 1, st.lastNx, st.lastNy, 0);
+        }
+      }
+    }
+  }
+  cvs.addEventListener('touchend', finishTouchGesture, { passive: false });
+  cvs.addEventListener('touchcancel', finishTouchGesture, { passive: false });
+
+  let mobileComposing = false;
+  $('btnMobileKb').addEventListener('click', () => {
+    if (!connected) {
+      toast('请先连接远端设备后再唤起键盘', 'err');
+      return;
+    }
+    const inp = $('mobileKbInput');
+    inp.value = '';
+    inp.focus();
+    toast('已唤起输入焦点，可直接通过软键盘向远端输入');
+  });
+  $('mobileKbInput').addEventListener('compositionstart', () => {
+    mobileComposing = true;
+  });
+  $('mobileKbInput').addEventListener('compositionend', (ev) => {
+    mobileComposing = false;
+    const text = ev.data || $('mobileKbInput').value;
+    $('mobileKbInput').value = '';
+    if (text && connected && !sessionViewOnly && isTauri && invoke) {
+      invoke('remote_type', { text }).catch(() => {});
+    }
+  });
+  $('mobileKbInput').addEventListener('input', () => {
+    if (mobileComposing) return;
+    const text = $('mobileKbInput').value;
+    if (!text) return;
+    $('mobileKbInput').value = '';
+    if (connected && !sessionViewOnly && isTauri && invoke) {
+      invoke('remote_type', { text }).catch(() => {});
+    }
+  });
+  $('mobileKbInput').addEventListener('keydown', (ev) => {
+    if (!connected || sessionViewOnly || !isTauri || !invoke || mobileComposing) return;
+    const vk = SPECIAL_VK[ev.key];
+    if (vk && (ev.key === 'Backspace' || ev.key === 'Enter' || ev.key === 'Tab' || ev.key === 'Escape' || ev.key.startsWith('Arrow'))) {
+      ev.preventDefault();
+      invoke('remote_key_event', { action: 0, vk, flags: 0, unicodeChar: 0 }).catch(() => {});
+      invoke('remote_key_event', { action: 1, vk, flags: 0, unicodeChar: 0 }).catch(() => {});
+    }
+  });
 
   // ---- Full Developer Cross-OS Keyboard + Seamless Clipboard Sync ----
   const SPECIAL_VK = {
@@ -3224,7 +3585,11 @@ window.addEventListener('DOMContentLoaded', () => {
         listen('remote-tile-frame', (event) => handleTilePushEvent(event.payload));
         listen('remote-cursor', (event) => handleRemoteCursor(event.payload));
         listen('remote-rtt', (event) => {
-          lastRttMs = Number(event.payload) || 0;
+          const sample = Number(event.payload) || 0;
+          lastRttMs = sample;
+          if (sample > 0) {
+            ewmaRttMs = ewmaRttMs > 0 ? (ewmaRttMs * 0.7 + sample * 0.3) : sample;
+          }
           updateHud();
         });
         listen('remote-disconnected', (event) => {

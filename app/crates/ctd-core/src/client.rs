@@ -655,6 +655,11 @@ impl RemoteClient {
                         }
                     };
                     if !ack.ok {
+                        tracing::warn!(
+                            tunnel_id = tid,
+                            error = %ack.error,
+                            "Remote host rejected TCP tunnel stream"
+                        );
                         streams.lock().await.remove(&tid);
                         return;
                     }

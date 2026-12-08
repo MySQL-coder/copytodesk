@@ -416,17 +416,26 @@ fn encode_tile_png(
 }
 
 fn fnv1a_tile(rgba: &[u8], stride: usize, tx: usize, ty: usize, tw: usize, th: usize) -> u64 {
+    const FNV_PRIME: u64 = 1099511628211;
+    const RGB2_MASK: u64 = 0x00FF_FFFF_00FF_FFFF;
     let mut h: u64 = 14695981039346656037;
     let row_bytes = tw * 4;
     for y in 0..th {
         let start = (ty + y) * stride + tx * 4;
         let line = &rgba[start..start + row_bytes];
-        for px_bytes in line.chunks_exact(4) {
-            let px = (px_bytes[0] as u64)
-                | ((px_bytes[1] as u64) << 8)
-                | ((px_bytes[2] as u64) << 16);
+        let mut chunks8 = line.chunks_exact(8);
+        for pair in &mut chunks8 {
+            let two_px = u64::from_le_bytes([
+                pair[0], pair[1], pair[2], pair[3], pair[4], pair[5], pair[6], pair[7],
+            ]) & RGB2_MASK;
+            h ^= two_px;
+            h = h.wrapping_mul(FNV_PRIME);
+        }
+        let rem = chunks8.remainder();
+        if rem.len() >= 4 {
+            let px = (rem[0] as u64) | ((rem[1] as u64) << 8) | ((rem[2] as u64) << 16);
             h ^= px;
-            h = h.wrapping_mul(1099511628211);
+            h = h.wrapping_mul(FNV_PRIME);
         }
     }
     if h == 0 {

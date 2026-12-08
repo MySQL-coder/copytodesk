@@ -457,43 +457,151 @@
     return out;
   }
 
-  const P1305 = (1n << 130n) - 5n;
+  // Zero-allocation 10x13-bit limb Poly1305 (RFC 8439, exact 53-bit-safe SMI arithmetic, zero BigInt GC)
+  const POLY_H = new Uint32Array(10);
+  const POLY_R = new Uint32Array(10);
+  const POLY_C = new Uint32Array(10);
+  const POLY_D = new Float64Array(10);
+  const POLY_BLK = new Uint8Array(16);
+
+  function poly1305FeedBlock(block16, off, highBit) {
+    const t0 = block16[off] | (block16[off + 1] << 8);
+    const t1 = block16[off + 2] | (block16[off + 3] << 8);
+    const t2 = block16[off + 4] | (block16[off + 5] << 8);
+    const t3 = block16[off + 6] | (block16[off + 7] << 8);
+    const t4 = block16[off + 8] | (block16[off + 9] << 8);
+    const t5 = block16[off + 10] | (block16[off + 11] << 8);
+    const t6 = block16[off + 12] | (block16[off + 13] << 8);
+    const t7 = block16[off + 14] | (block16[off + 15] << 8);
+
+    const w0 = (t0 | (t1 << 16)) >>> 0;
+    const w1 = (t2 | (t3 << 16)) >>> 0;
+    const w2 = (t4 | (t5 << 16)) >>> 0;
+    const w3 = (t6 | (t7 << 16)) >>> 0;
+
+    POLY_H[0] += w0 & 0x1fff;
+    POLY_H[1] += (w0 >>> 13) & 0x1fff;
+    POLY_H[2] += ((w0 >>> 26) | (w1 << 6)) & 0x1fff;
+    POLY_H[3] += (w1 >>> 7) & 0x1fff;
+    POLY_H[4] += ((w1 >>> 20) | (w2 << 12)) & 0x1fff;
+    POLY_H[5] += (w2 >>> 1) & 0x1fff;
+    POLY_H[6] += (w2 >>> 14) & 0x1fff;
+    POLY_H[7] += ((w2 >>> 27) | (w3 << 5)) & 0x1fff;
+    POLY_H[8] += (w3 >>> 8) & 0x1fff;
+    POLY_H[9] += ((w3 >>> 21) & 0x07ff) | (highBit << 11);
+
+    for (let i = 0; i < 10; i++) {
+      let sum = 0;
+      for (let j = 0; j < 10; j++) {
+        sum += POLY_H[j] * (j <= i ? POLY_R[i - j] : 5 * POLY_R[i + 10 - j]);
+      }
+      POLY_D[i] = sum;
+    }
+
+    let carry = 0;
+    for (let i = 0; i < 10; i++) {
+      const v = POLY_D[i] + carry;
+      carry = Math.floor(v / 8192);
+      POLY_H[i] = v - carry * 8192;
+    }
+    POLY_H[0] += carry * 5;
+    carry = POLY_H[0] >>> 13;
+    POLY_H[0] &= 0x1fff;
+    POLY_H[1] += carry;
+  }
+
+  function poly1305FeedPadded(bytes) {
+    let off = 0;
+    const fullEnd = bytes.length & ~15;
+    while (off < fullEnd) {
+      poly1305FeedBlock(bytes, off, 1);
+      off += 16;
+    }
+    if (off < bytes.length) {
+      POLY_BLK.fill(0);
+      POLY_BLK.set(bytes.subarray(off), 0);
+      poly1305FeedBlock(POLY_BLK, 0, 1);
+    }
+  }
 
   function poly1305Mac(otk32, aad, ciphertext) {
-    const clampR = new Uint8Array(otk32.subarray(0, 16));
-    clampR[3] &= 15; clampR[7] &= 15; clampR[11] &= 15; clampR[15] &= 15;
-    clampR[4] &= 252; clampR[8] &= 252; clampR[12] &= 252;
+    const r0 = ((otk32[0] | (otk32[1] << 8) | (otk32[2] << 16) | ((otk32[3] & 15) << 24))) >>> 0;
+    const r1 = (((otk32[4] & 252) | (otk32[5] << 8) | (otk32[6] << 16) | ((otk32[7] & 15) << 24))) >>> 0;
+    const r2 = (((otk32[8] & 252) | (otk32[9] << 8) | (otk32[10] << 16) | ((otk32[11] & 15) << 24))) >>> 0;
+    const r3 = (((otk32[12] & 252) | (otk32[13] << 8) | (otk32[14] << 16) | ((otk32[15] & 15) << 24))) >>> 0;
 
-    let r = 0n;
-    for (let i = 15; i >= 0; i--) r = (r << 8n) | BigInt(clampR[i]);
-    let s = 0n;
-    for (let i = 31; i >= 16; i--) s = (s << 8n) | BigInt(otk32[i]);
+    POLY_R[0] = r0 & 0x1fff;
+    POLY_R[1] = (r0 >>> 13) & 0x1fff;
+    POLY_R[2] = ((r0 >>> 26) | (r1 << 6)) & 0x1fff;
+    POLY_R[3] = (r1 >>> 7) & 0x1fff;
+    POLY_R[4] = ((r1 >>> 20) | (r2 << 12)) & 0x1fff;
+    POLY_R[5] = (r2 >>> 1) & 0x1fff;
+    POLY_R[6] = (r2 >>> 14) & 0x1fff;
+    POLY_R[7] = ((r2 >>> 27) | (r3 << 5)) & 0x1fff;
+    POLY_R[8] = (r3 >>> 8) & 0x1fff;
+    POLY_R[9] = (r3 >>> 21) & 0x07ff;
 
-    const aadPad = (16 - (aad.length % 16)) % 16;
-    const ctPad = (16 - (ciphertext.length % 16)) % 16;
-    const macData = new Uint8Array(aad.length + aadPad + ciphertext.length + ctPad + 16);
-    let pos = 0;
-    macData.set(aad, pos);
-    pos += aad.length + aadPad;
-    macData.set(ciphertext, pos);
-    pos += ciphertext.length + ctPad;
-    const ldv = new DataView(macData.buffer, pos, 16);
-    ldv.setBigUint64(0, BigInt(aad.length), true);
-    ldv.setBigUint64(8, BigInt(ciphertext.length), true);
+    POLY_H.fill(0);
+    poly1305FeedPadded(aad);
+    poly1305FeedPadded(ciphertext);
 
-    let acc = 0n;
-    for (let off = 0; off < macData.length; off += 16) {
-      let n = 1n;
-      for (let i = 15; i >= 0; i--) n = (n << 8n) | BigInt(macData[off + i]);
-      acc = ((acc + n) * r) % P1305;
+    POLY_BLK.fill(0);
+    const ldv = new DataView(POLY_BLK.buffer);
+    ldv.setUint32(0, aad.length >>> 0, true);
+    ldv.setUint32(4, Math.floor(aad.length / 0x100000000) >>> 0, true);
+    ldv.setUint32(8, ciphertext.length >>> 0, true);
+    ldv.setUint32(12, Math.floor(ciphertext.length / 0x100000000) >>> 0, true);
+    poly1305FeedBlock(POLY_BLK, 0, 1);
+
+    // Final full reduction mod 2^130 - 5
+    let c = POLY_H[1] >>> 13;
+    POLY_H[1] &= 0x1fff;
+    for (let i = 2; i < 10; i++) {
+      POLY_H[i] += c;
+      c = POLY_H[i] >>> 13;
+      POLY_H[i] &= 0x1fff;
     }
-    acc = (acc + s) & ((1n << 128n) - 1n);
+    POLY_H[0] += c * 5;
+    c = POLY_H[0] >>> 13;
+    POLY_H[0] &= 0x1fff;
+    POLY_H[1] += c;
+    c = POLY_H[1] >>> 13;
+    POLY_H[1] &= 0x1fff;
+    POLY_H[2] += c;
 
+    // Compute g = h + 5 - 2^130; select g if g >= 0 (carry out of bit 130, which is bit 13 of limb 9)
+    POLY_C[0] = POLY_H[0] + 5;
+    c = POLY_C[0] >>> 13;
+    POLY_C[0] &= 0x1fff;
+    for (let i = 1; i < 9; i++) {
+      POLY_C[i] = POLY_H[i] + c;
+      c = POLY_C[i] >>> 13;
+      POLY_C[i] &= 0x1fff;
+    }
+    POLY_C[9] = POLY_H[9] + c - 8192;
+    const mask = (POLY_C[9] >>> 31) - 1; // 0xffffffff if h >= 2^130-5, else 0
+    POLY_C[9] &= 0x1fff;
+    for (let i = 0; i < 10; i++) {
+      POLY_H[i] = (POLY_H[i] & ~mask) | (POLY_C[i] & mask);
+    }
+
+    // Reassemble 128-bit h into four 32-bit words and add s = otk32[16..32] mod 2^128
+    const h32_0 = (POLY_H[0] | (POLY_H[1] << 13) | (POLY_H[2] << 26)) >>> 0;
+    const h32_1 = ((POLY_H[2] >>> 6) | (POLY_H[3] << 7) | (POLY_H[4] << 20)) >>> 0;
+    const h32_2 = ((POLY_H[4] >>> 12) | (POLY_H[5] << 1) | (POLY_H[6] << 14) | (POLY_H[7] << 27)) >>> 0;
+    const h32_3 = ((POLY_H[7] >>> 5) | (POLY_H[8] << 8) | (POLY_H[9] << 21)) >>> 0;
+
+    const sdv = new DataView(otk32.buffer, otk32.byteOffset + 16, 16);
     const tag = new Uint8Array(16);
-    for (let i = 0; i < 16; i++) {
-      tag[i] = Number(acc & 0xffn);
-      acc >>= 8n;
-    }
+    const tdv = new DataView(tag.buffer);
+    let sum64 = h32_0 + sdv.getUint32(0, true);
+    tdv.setUint32(0, sum64 >>> 0, true);
+    sum64 = h32_1 + sdv.getUint32(4, true) + Math.floor(sum64 / 0x100000000);
+    tdv.setUint32(4, sum64 >>> 0, true);
+    sum64 = h32_2 + sdv.getUint32(8, true) + Math.floor(sum64 / 0x100000000);
+    tdv.setUint32(8, sum64 >>> 0, true);
+    sum64 = h32_3 + sdv.getUint32(12, true) + Math.floor(sum64 / 0x100000000);
+    tdv.setUint32(12, sum64 >>> 0, true);
     return tag;
   }
 
@@ -708,7 +816,9 @@
       this.handshakeDone = false;
       this.manualClose = false;
       this.downloadCancel = false;
-      this.rxBuf = new Uint8Array(0);
+      this.rxBuf = new Uint8Array(65536);
+      this.rxRead = 0;
+      this.rxWrite = 0;
       this.waiters = new Map();
       this.uploadStates = new Map();
       this.uploadWaiters = [];
@@ -717,19 +827,35 @@
     }
 
     _appendRx(chunk) {
-      if (this.rxBuf.length === 0) {
-        this.rxBuf = chunk;
-      } else {
-        const merged = new Uint8Array(this.rxBuf.length + chunk.length);
-        merged.set(this.rxBuf, 0);
-        merged.set(chunk, this.rxBuf.length);
-        this.rxBuf = merged;
+      if (this.rxRead === this.rxWrite) {
+        this.rxRead = 0;
+        this.rxWrite = 0;
       }
+      const unread = this.rxWrite - this.rxRead;
+      if (this.rxWrite + chunk.length > this.rxBuf.length) {
+        if (unread + chunk.length <= this.rxBuf.length) {
+          this.rxBuf.copyWithin(0, this.rxRead, this.rxWrite);
+          this.rxRead = 0;
+          this.rxWrite = unread;
+        } else {
+          let nextCap = this.rxBuf.length * 2;
+          while (nextCap < unread + chunk.length) nextCap *= 2;
+          const grown = new Uint8Array(nextCap);
+          if (unread > 0) {
+            grown.set(this.rxBuf.subarray(this.rxRead, this.rxWrite), 0);
+          }
+          this.rxBuf = grown;
+          this.rxRead = 0;
+          this.rxWrite = unread;
+        }
+      }
+      this.rxBuf.set(chunk, this.rxWrite);
+      this.rxWrite += chunk.length;
     }
 
     _pumpFrames() {
-      while (this.rxBuf.length >= HEADER_SIZE) {
-        const dv = new DataView(this.rxBuf.buffer, this.rxBuf.byteOffset, HEADER_SIZE);
+      while (this.rxWrite - this.rxRead >= HEADER_SIZE) {
+        const dv = new DataView(this.rxBuf.buffer, this.rxBuf.byteOffset + this.rxRead, HEADER_SIZE);
         const magic = dv.getUint32(0, true);
         if (magic !== MAGIC) {
           this.close(false, '远端协议魔数不匹配');
@@ -746,17 +872,19 @@
           this.close(false, '远端协议帧超限或版本不兼容');
           return;
         }
-        if (this.rxBuf.length < HEADER_SIZE + payloadLen) {
+        if (this.rxWrite - this.rxRead < HEADER_SIZE + payloadLen) {
           return;
         }
 
-        const rawPayload = this.rxBuf.slice(HEADER_SIZE, HEADER_SIZE + payloadLen);
-        this.rxBuf = this.rxBuf.slice(HEADER_SIZE + payloadLen);
+        const pStart = this.rxRead + HEADER_SIZE;
+        const pEnd = pStart + payloadLen;
+        this.rxRead = pEnd;
 
-        let payload = rawPayload;
+        let payload;
         if (this.rxCipher) {
+          const rawView = this.rxBuf.subarray(pStart, pEnd);
           try {
-            payload = this.rxCipher.open(version, msgType, flags, channel, seqId, rawPayload);
+            payload = this.rxCipher.open(version, msgType, flags, channel, seqId, rawView);
           } catch (err) {
             this._rejectAllWaiters(err);
             this.close(true);
@@ -765,6 +893,13 @@
         } else if (this.handshakeDone) {
           this.close(false, '拒绝未加密明文帧');
           return;
+        } else {
+          payload = this.rxBuf.slice(pStart, pEnd);
+        }
+
+        if (this.rxRead === this.rxWrite) {
+          this.rxRead = 0;
+          this.rxWrite = 0;
         }
 
         this._dispatchFrame(msgType, flags, payload);
@@ -1274,7 +1409,7 @@
           os: (globalScope.navigator && globalScope.navigator.platform) ? globalScope.navigator.platform : 'web',
           arch: 'wasm/js-e2ee',
           mode: 'web-e2ee-v2',
-          version: '1.4.0',
+          version: '1.5.0',
           downloadsDir: '浏览器默认下载目录',
           sharedDir: '',
           osAutoStart: false,
@@ -1326,7 +1461,7 @@
         const t0 = performance.now();
         let relayOk = false;
         let detail = '';
-        let ver = '1.4.0';
+        let ver = '1.5.0';
         try {
           const r = await fetch(`${httpBase}/api/health`);
           const ms = (performance.now() - t0).toFixed(1);

@@ -16,6 +16,7 @@ import argparse
 import asyncio
 import base64
 import datetime
+import gzip
 import hashlib
 import hmac
 import json
@@ -442,17 +443,73 @@ async def handle_relay_client(reader: asyncio.StreamReader, writer: asyncio.Stre
             pass
 
 
+WEB_CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; media-src 'self' blob:; "
+    "connect-src 'self' https://api.github.com ws: wss: http: https:; "
+    "object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+)
+STATIC_CACHE = {}  # filename -> (mtime_ns, size, raw_bytes, gzip_bytes, etag)
+
+
 def http_response(status_line, content_type, body: bytes, extra_headers=None):
     hdrs = [
         f"HTTP/1.1 {status_line}",
         f"Content-Type: {content_type}",
         f"Content-Length: {len(body)}",
+        "X-Content-Type-Options: nosniff",
+        "X-Frame-Options: DENY",
+        "Referrer-Policy: no-referrer",
         "Connection: close",
     ]
+    if content_type.startswith("text/html"):
+        hdrs.append(f"Content-Security-Policy: {WEB_CSP}")
     if extra_headers:
         for k, v in extra_headers.items():
             hdrs.append(f"{k}: {v}")
     return ("\r\n".join(hdrs) + "\r\n\r\n").encode("utf-8") + body
+
+
+def build_static_response(filename: str, content_type: str, accept_enc: str, inm: str, fallback: bytes = b"") -> bytes:
+    p = os.path.join(UI_DIR, filename)
+    try:
+        st = os.stat(p)
+        cached = STATIC_CACHE.get(filename)
+        if not cached or cached[0] != st.st_mtime_ns or cached[1] != st.st_size:
+            with open(p, "rb") as f:
+                raw = f.read()
+            gz = gzip.compress(raw, compresslevel=6)
+            etag = f'W/"{st.st_size:x}-{st.st_mtime_ns:x}"'
+            cached = (st.st_mtime_ns, st.st_size, raw, gz, etag)
+            STATIC_CACHE[filename] = cached
+        _, _, raw, gz, etag = cached
+    except OSError:
+        return http_response("200 OK", content_type, fallback)
+
+    headers = {"ETag": etag, "Cache-Control": "no-cache", "Vary": "Accept-Encoding"}
+    if inm and etag in inm:
+        return http_response("304 Not Modified", content_type, b"", headers)
+    if "gzip" in accept_enc.lower() and len(gz) < len(raw):
+        headers["Content-Encoding"] = "gzip"
+        return http_response("200 OK", content_type, gz, headers)
+    return http_response("200 OK", content_type, raw, headers)
+
+
+def is_allowed_ws_origin(origin_hdr: str, host_hdr: str) -> bool:
+    if not origin_hdr:
+        return True
+    try:
+        parsed = urllib.parse.urlparse(origin_hdr)
+        orig_host = (parsed.hostname or "").lower()
+        req_host = host_hdr.split(":", 1)[0].strip().lower()
+        if not orig_host or not req_host:
+            return False
+        if orig_host == req_host:
+            return True
+        loopbacks = {"127.0.0.1", "localhost", "::1"}
+        return orig_host in loopbacks and req_host in loopbacks
+    except Exception:
+        return False
 
 
 def ws_encode_frame(opcode: int, payload: bytes) -> bytes:
@@ -640,6 +697,10 @@ async def handle_http(reader: asyncio.StreamReader, writer: asyncio.StreamWriter
         req_admin_key = ""
         upgrade_hdr = ""
         ws_key = ""
+        host_hdr = ""
+        origin_hdr = ""
+        accept_enc = ""
+        inm_hdr = ""
         hdr_count = 0
         while True:
             hline = await read_line_bounded(reader, 5.0)
@@ -660,6 +721,14 @@ async def handle_http(reader: asyncio.StreamReader, writer: asyncio.StreamWriter
                 upgrade_hdr = s.split(":", 1)[1].strip()
             elif low.startswith("sec-websocket-key:"):
                 ws_key = s.split(":", 1)[1].strip()
+            elif low.startswith("host:"):
+                host_hdr = s.split(":", 1)[1].strip()
+            elif low.startswith("origin:"):
+                origin_hdr = s.split(":", 1)[1].strip()
+            elif low.startswith("accept-encoding:"):
+                accept_enc = s.split(":", 1)[1].strip()
+            elif low.startswith("if-none-match:"):
+                inm_hdr = s.split(":", 1)[1].strip()
         if content_len < 0 or content_len > 65536:
             writer.write(http_response("413 Payload Too Large", "text/plain", b"Payload Too Large"))
             await writer.drain()
@@ -672,23 +741,21 @@ async def handle_http(reader: asyncio.StreamReader, writer: asyncio.StreamWriter
                 writer.write(http_response("400 Bad Request", "text/plain", b"Expected WebSocket Upgrade"))
                 await writer.drain()
                 return
+            if not is_allowed_ws_origin(origin_hdr, host_hdr):
+                writer.write(http_response("403 Forbidden", "text/plain", b"Cross-Origin WebSocket Blocked"))
+                await writer.drain()
+                return
             qs = urllib.parse.parse_qs(query_str)
             dev_id = (qs.get("deviceId") or [""])[0].strip()
             await handle_ws_tunnel(reader, writer, dev_id, ws_key)
             return
 
         if method == "GET" and path == "/":
-            p = os.path.join(UI_DIR, "index.html")
-            data = open(p, "rb").read() if os.path.exists(p) else b"<h1>CopyToDesk Relay Online</h1>"
-            writer.write(http_response("200 OK", "text/html; charset=utf-8", data))
+            writer.write(build_static_response("index.html", "text/html; charset=utf-8", accept_enc, inm_hdr, b"<h1>CopyToDesk Relay Online</h1>"))
         elif method == "GET" and path == "/web-e2ee.js":
-            p = os.path.join(UI_DIR, "web-e2ee.js")
-            data = open(p, "rb").read() if os.path.exists(p) else b""
-            writer.write(http_response("200 OK", "application/javascript; charset=utf-8", data))
+            writer.write(build_static_response("web-e2ee.js", "application/javascript; charset=utf-8", accept_enc, inm_hdr, b""))
         elif method == "GET" and path == "/app.js":
-            p = os.path.join(UI_DIR, "app.js")
-            data = open(p, "rb").read() if os.path.exists(p) else b""
-            writer.write(http_response("200 OK", "application/javascript; charset=utf-8", data))
+            writer.write(build_static_response("app.js", "application/javascript; charset=utf-8", accept_enc, inm_hdr, b""))
         elif method == "GET" and path == "/api/lookup":
             qs = urllib.parse.parse_qs(query_str)
             dev_id = (qs.get("deviceId") or [""])[0].strip()
@@ -717,7 +784,7 @@ async def handle_http(reader: asyncio.StreamReader, writer: asyncio.StreamWriter
                 ]
                 writer.write(http_response("200 OK", "application/json", json.dumps({"devices": devs, "privacyProtected": False}).encode("utf-8")))
         elif method == "GET" and path == "/api/health":
-            out = {"status": "ok", "version": "1.4.0", "wsTunnel": True, "privacyProtected": not ALLOW_PUBLIC_LIST, "onlineHosts": len(hosts), "ownedDevices": len(device_owners), **stats}
+            out = {"status": "ok", "version": "1.5.0", "wsTunnel": True, "privacyProtected": not ALLOW_PUBLIC_LIST, "onlineHosts": len(hosts), "ownedDevices": len(device_owners), **stats}
             writer.write(http_response("200 OK", "application/json", json.dumps(out).encode("utf-8")))
         elif method == "POST" and path.startswith("/api/"):
             # Legacy plaintext HTTP /api/* proxy stays retired: Browser Web Client v1.4.0+ uses /ws/tunnel E2EE v2.
@@ -751,8 +818,8 @@ async def main():
 
     relay_srv = await asyncio.start_server(handle_relay_client, args.bind, args.relay_port)
     http_srv = await asyncio.start_server(lambda r, w: handle_http(r, w, args.relay_port), args.bind, args.http_port)
-    print(f"[SignalingRelay-Py v1.4.0] TCP Relay listening on {args.bind}:{args.relay_port} (privacy={not ALLOW_PUBLIC_LIST})", flush=True)
-    print(f"[SignalingRelay-Py v1.4.0] Zero-Trust Web E2EE Viewer & WS Tunnel listening on http://{args.bind}:{args.http_port}", flush=True)
+    print(f"[SignalingRelay-Py v1.5.0] TCP Relay listening on {args.bind}:{args.relay_port} (privacy={not ALLOW_PUBLIC_LIST})", flush=True)
+    print(f"[SignalingRelay-Py v1.5.0] Zero-Trust Web E2EE Viewer & WS Tunnel listening on http://{args.bind}:{args.http_port}", flush=True)
     async with relay_srv, http_srv:
         await asyncio.gather(relay_srv.serve_forever(), http_srv.serve_forever())
 

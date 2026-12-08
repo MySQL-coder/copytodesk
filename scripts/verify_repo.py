@@ -110,6 +110,9 @@ def main() -> None:
         f"Relay version mismatch: relay={m_relay_ver.group(1) if m_relay_ver else None} vs Cargo={cargo_ver}"
     )
     assert '"v": 2' in relay_src and "hmacKey" in relay_src, "Missing v2 ownership logic in signaling-relay.py"
+    assert "WEB_CSP" in relay_src and "is_allowed_ws_origin" in relay_src, (
+        "Missing HTTP CSP or WebSocket Origin guard in signaling-relay.py"
+    )
     with tempfile.TemporaryDirectory() as td:
         owners_file = Path(td) / "device_owners.json"
         sample = {"100200300": {"v": 2, "hmacKey": "aa" * 32}, "999888777": "bb" * 32}
